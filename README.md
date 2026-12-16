@@ -1,2 +1,95 @@
-# openuv-aprs-kiss
-APRS KISS app for OpenUV on the Baofeng UV-5R Mini: bidirectional KISS over Bluetooth LE.
+# APRS KISS
+
+A user app for [Open UV-5R Mini](https://github.com/MegaTheLEGEND/Open-UV5R-Mini) that turns the radio into a KISS TNC on Bluetooth LE. Install the app and leave the system firmware as it is.
+
+Both directions are in the app:
+
+- **Radio to phone.** A frame the FSK modem accepts is sent as one KISS data frame.
+- **Phone to radio.** A KISS data frame is transmitted as AX.25 after the radio's own transmit checks (TX lock and the amateur-band rules, the same path as any other transmission).
+
+The phone builds the AX.25 header. This app does not insert a call sign.
+
+## Install
+
+The app is built on the firmware's web page, not by flashing a system image.
+
+1. Open [the app builder](https://megathelegend.github.io/Open-UV5R-Mini/remote.html#make) in a browser.
+2. Give it this `aprs_kiss` folder (`manifest.json` and the five source files).
+3. Build it and install it over the programming cable, or over BT SERIAL if the radio's Bluetooth menu is already on.
+4. On the radio, open it from **MENU → APPS → APRS KISS**, or from the **BLUETOOTH** list.
+
+To keep it running on the main screen, set **MODULATION** to **APRS KISS**. That is a different mode from the built-in APRS app. The two cannot share the modem. If MODULATION stays on APRS, this app is stopped and APRS starts again. FM does not do that. **EXIT** leaves this app running; with MODULATION set to APRS KISS the mode takes it over within a few seconds.
+
+The app does not retune by itself. **2** sets 144.800 MHz, FM, wide, no tone. **3** sets 144.390 MHz the same way. **\*** switches the receive tones and saves that choice. **0** clears the counters. **5** drops the link and advertises again. The flashlight key, held, shows the same list.
+
+## Connect a phone
+
+The radio advertises the BLE KISS service used by aprs.fi, under the name **UV5RKISS**.
+
+| | UUID |
+| --- | --- |
+| Service | `00000001-ba2a-46c9-ae49-01b0961f68bb` |
+| TX, phone writes | `00000002-ba2a-46c9-ae49-01b0961f68bb` |
+| RX, phone subscribes | `00000003-ba2a-46c9-ae49-01b0961f68bb` |
+
+These apps can use that service: **aprs.fi** on iOS and Android, **APRS Connect** (Bluetooth LE TNC), and Mobilinkd's **APRSDroid** build with Bluetooth LE. The APRSDroid release from its own site speaks classic Bluetooth serial.
+
+There is no pairing. The link rejects pairing so aprs.fi can connect without the radio's passkey. The title shows **ADV** while it is advertising, **LINK** when a phone is connected, and **KISS** once the phone has subscribed.
+
+ATT MTU stays 23, so each notification carries at most 20 KISS bytes. A frame may span notifications. The phone concatenates them.
+
+A KISS data frame is `C0`, command `00` (port nibble ignored), the AX.25 bytes with `C0` and `DB` escaped, then `C0`. On the air the FCS is not in that payload: the app adds it before transmitting, and the modem has already removed it from a frame that was heard.
+
+## KISS commands
+
+| Command | What it does |
+| --- | --- |
+| `0x00` data | Queued and transmitted, up to two frames. Payload 16 to 240 bytes, then the FCS. |
+| `0x01` TX delay | Units of 10 ms. Default 50 (500 ms). Becomes the opening flags, at least 8 and at most 150. |
+| `0x02` persistence | 0 to 255. Default 63. |
+| `0x03` slot time | Units of 10 ms. Default 10 (100 ms). A value of 0 is treated as 10 ms. |
+| `0x04` TX tail | Stored and shown as `TL`. Not applied on the air: `RADIO_SendAfsk` always ends with 3 flags, and an app cannot change that. |
+| `0x05` full duplex | Off unless the phone sets it. When on, the app does not wait for a clear channel. |
+| `0x06` SetHardware | Ignored. The link stays in KISS. |
+| `0x0F` Return | Ignored. The link stays in KISS. |
+
+A persistence of 0 would never win the roll. After 10 seconds of a clear channel the frame is sent anyway. The screen counts received frames (`R`), transmissions (`T`), refusals (`Y`), dropped KISS frames (`D`), frames that did not fit toward the phone (`M`), and ignored commands (`I`).
+
+## Transmit
+
+Before a frame goes out, the app calls `RADIO_TxRefusal` and `RADIO_StartTx`. A channel the radio will not transmit on is refused, the frame is dropped, and the reason is shown. That includes TX lock, the amateur bands, a receive-only channel, AM or USB, and a missing calibration. 144.800 MHz is inside the default ham lock for ITU and EU.
+
+The transmit audio is Bell 202, 1200 and 2200 Hz. The receive modem is 1200/1800 or 1200/2400, the same two choices as the APRS app. **\*** selects which one. Both sit away from Bell 202's 2200 Hz mark tone.
+
+While a phone is connected it can key the transmitter, on whatever frequency the radio is tuned to, whenever those checks pass. That is the point of a KISS TNC and it is also the risk. If another radio is already beaconing as SA0RUN-7, use a different SSID here, or do not beacon from both at once.
+
+## ATAK and a Garmin watch
+
+aprs.fi can show the stations on a map. This link stays KISS. It does not produce Cursor on Target, so ATAK has nothing to plot, and a Garmin watch that shows ATAK's Garmin plugin has nothing to display. That hop is outside the radio.
+
+A few more limits, all in the current firmware, and none of them need a patch:
+
+- The Bluetooth address is a random address and it changes about every 15 minutes. If the phone loses the radio, scan again.
+- With the Bluetooth menu on, and this app only in the background, the radio alternates this advert with the serial-port advert about every 2 seconds. Leave the app on the screen, or turn that menu off, when you want a steady advert.
+- The app cannot call `BT_Quiet`. A frame that is still queued after the phone disconnects can go out while the radio is advertising, and those bursts can be heard in the audio.
+- Opening any other app stops the mode. Dual watch pauses it.
+
+## What was tested
+
+`make test` compiles `kiss.c` and `gatt_kiss.c` with `gcc -std=c11 -Wall -Wextra -Werror` and checks:
+
+- CRC-16/X.25 of `123456789` is `0x906E`, and a data frame gets that FCS low byte first
+- `C0` and `DB` inside a frame are escaped, and a frame split across two writes is reassembled
+- the port nibble is ignored
+- TX delay, persistence, slot time, TX tail and full duplex
+- SetHardware, Return and an unknown command are ignored
+- short, broken and oversized frames are dropped, and a third frame does not fit in the queue of two
+- preamble flags for 500 ms, 0 ms and a very long delay
+- CSMA: full duplex on a busy channel, a future slot, carrier sense, a slot of 0, persistence, and the 10 second ceiling
+- GATT: MTU 23, the GAP and KISS services, the TX and RX declarations, find-by-type-value, the notify switch, a KISS write command, a 40-byte notify split into two 20-byte notifications, and a 31-byte advert that contains the service UUID and the name UV5RKISS
+
+`make syntax` also type-checks `aprs_kiss.c` against the Open-UV5R-Mini headers. The pi32v2 toolchain is not on this machine, so no radio binary was produced. No radio was flashed, and nothing here was tried on the air.
+
+## Credit
+
+This app calls the Open UV-5R Mini interface. The firmware is separate, under its own MIT licence, Commons Clause and credit condition: [MegaTheLEGEND/Open-UV5R-Mini](https://github.com/MegaTheLEGEND/Open-UV5R-Mini). The sources in this folder were written for this app.

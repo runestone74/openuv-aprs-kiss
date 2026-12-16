@@ -1,0 +1,203 @@
+/* KISS encoder and decoder.
+ * Frames start and end with 0xC0. 0xC0 and 0xDB inside a frame are escaped.
+ * Command 0x00 is data. The phone sends AX.25 without FCS, and the app adds the FCS before transmit.
+ */
+#include "kiss.h"
+
+#include <stddef.h>
+
+void *memcpy(void *to, const void *from, size_t n);
+
+void kiss_init(Kiss *k)
+{
+	unsigned i;
+
+	for (i = 0; i < sizeof *k; i++)
+		((uint8_t *)k)[i] = 0;
+	k->txdelay_ms = 500;                                   /* KISS 50 x 10 ms */
+	k->persist = 63;
+	k->slot_ms = 100;                                      /* KISS 10 x 10 ms */
+}
+
+void kiss_parser_reset(Kiss *k)
+{
+	k->in = k->got = k->esc = k->over = k->bad = 0;
+	k->n = 0;
+}
+
+uint16_t kiss_fcs(const uint8_t *p, unsigned n)
+{
+	uint16_t crc = 0xFFFFu;
+
+	while (n--) {
+		crc ^= *p++;
+		for (int b = 0; b < 8; b++)
+			crc = (crc & 1u) ? (uint16_t)((crc >> 1) ^ 0x8408u) : (uint16_t)(crc >> 1);
+	}
+	return (uint16_t)~crc;
+}
+
+static void finish(Kiss *k)
+{
+	uint16_t f;
+	uint8_t slot;
+
+	if (!k->got)
+		return;
+	if (k->cmd != KISS_DATA) {
+		if (k->bad || k->esc)
+			return;
+		/* Return has no argument. A setting with no byte is left as it was. */
+		switch (k->cmd) {
+		case KISS_TXDELAY:  if (k->n >= 1u) k->txdelay_ms = (uint16_t)k->param * 10u; break;
+		case KISS_P:        if (k->n >= 1u) k->persist = k->param; break;
+		case KISS_SLOTTIME: if (k->n >= 1u) k->slot_ms = (uint16_t)k->param * 10u; break;
+		case KISS_TXTAIL:   if (k->n >= 1u) k->txtail_ms = (uint16_t)k->param * 10u; break;
+		case KISS_FULLDUP:  if (k->n >= 1u) k->fullduplex = k->param ? 1u : 0u; break;
+		default:            k->ignored++; break;
+		}
+		return;
+	}
+	if (k->bad || k->esc || k->over || k->n < KISS_PAYLOAD_MIN || k->qn >= KISS_AIR_SLOTS) {
+		k->drops++;
+		return;
+	}
+	slot = (uint8_t)((k->qh + k->qn) % KISS_AIR_SLOTS);
+	memcpy(k->q[slot], k->buf, k->n);
+	f = kiss_fcs(k->buf, k->n);
+	k->q[slot][k->n] = (uint8_t)f;
+	k->q[slot][k->n + 1u] = (uint8_t)(f >> 8);
+	k->qlen[slot] = (uint16_t)(k->n + 2u);
+	k->qn++;
+	k->accepted++;
+}
+
+static void byte_in(Kiss *k, uint8_t b)
+{
+	if (b == KISS_FEND) {
+		if (k->in)
+			finish(k);
+		k->in = 1;
+		k->got = k->esc = k->over = k->bad = 0;
+		k->n = 0;
+		return;
+	}
+	if (!k->in)
+		return;
+	if (!k->got) {
+		k->cmd = (uint8_t)(b & 0x0Fu);
+		k->got = 1;
+		return;
+	}
+	if (b == KISS_FESC) {
+		k->esc = 1;
+		return;
+	}
+	if (k->esc) {
+		if (b == KISS_TFEND)
+			b = KISS_FEND;
+		else if (b == KISS_TFESC)
+			b = KISS_FESC;
+		else
+			k->bad = 1;
+		k->esc = 0;
+	}
+	if (k->cmd == KISS_DATA) {
+		if (k->n >= KISS_PAYLOAD_MAX)
+			k->over = 1;
+		else
+			k->buf[k->n++] = b;
+	} else if (k->n == 0u) {
+		k->param = b;
+		k->n = 1;
+	} else if (k->n < 255u)
+		k->n++;
+}
+
+unsigned kiss_write(Kiss *k, const uint8_t *p, unsigned n)
+{
+	unsigned before = k->accepted;
+
+	while (n--)
+		byte_in(k, *p++);
+	return k->accepted - before;
+}
+
+int kiss_pending(const Kiss *k)
+{
+	return k->qn;
+}
+
+unsigned kiss_take(Kiss *k, uint8_t *out, unsigned max)
+{
+	unsigned n;
+
+	if (!k->qn)
+		return 0;
+	n = k->qlen[k->qh];
+	if (n > max)
+		return 0;
+	memcpy(out, k->q[k->qh], n);
+	k->qh = (uint8_t)((k->qh + 1u) % KISS_AIR_SLOTS);
+	k->qn--;
+	return n;
+}
+
+unsigned kiss_encode(const uint8_t *frame, unsigned n, uint8_t *out, unsigned max)
+{
+	unsigned k = 0, i;
+
+	if (max < 3u)
+		return 0;
+	out[k++] = KISS_FEND;
+	out[k++] = KISS_DATA;
+	for (i = 0; i < n; i++) {
+		uint8_t c = frame[i];
+		unsigned need = (c == KISS_FEND || c == KISS_FESC) ? 2u : 1u;
+
+		if (k + need + 1u > max)
+			return 0;
+		if (c == KISS_FEND) {
+			out[k++] = KISS_FESC;
+			out[k++] = KISS_TFEND;
+		} else if (c == KISS_FESC) {
+			out[k++] = KISS_FESC;
+			out[k++] = KISS_TFESC;
+		} else
+			out[k++] = c;
+	}
+	out[k++] = KISS_FEND;
+	return k;
+}
+
+unsigned kiss_preamble_flags(uint16_t txdelay_ms)
+{
+	unsigned pre = ((uint32_t)txdelay_ms * 3u + 19u) / 20u;
+
+	if (pre < 8u)
+		pre = 8u;
+	if (pre > 150u)
+		pre = 150u;
+	return pre;
+}
+
+int kiss_csma(const Kiss *k, int carrier, uint32_t now, uint32_t start,
+              uint32_t *next, int roll)
+{
+	uint16_t slot = k->slot_ms ? k->slot_ms : 10u;
+
+	if ((int32_t)(now - *next) < 0)
+		return 0;
+	if (k->fullduplex)
+		return 1;
+	if (carrier) {
+		*next = now + slot;
+		return 0;
+	}
+	if ((uint32_t)(now - start) >= 10000u)
+		return 1;
+	if (k->persist >= 255u || (roll & 255) < k->persist)
+		return 1;
+	*next = now + slot;
+	return 0;
+}

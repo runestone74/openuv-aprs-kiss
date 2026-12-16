@@ -1,0 +1,877 @@
+// APRS KISS: KISS over Bluetooth LE, both ways. Heard packets go to the phone, and the phone can transmit.
+/* Comments for SA0RUN, added for the app builder. They do not change the code.
+ *
+ * What the app does:
+ * Heard AX.25 frames are sent to the phone as KISS over Bluetooth Low Energy.
+ * KISS from the phone is transmitted by the radio, after the radio's own transmit checks.
+ * The system firmware is not replaced. The app is installed like any other OpenUV app.
+ *
+ * Using it on the radio:
+ * MENU -> APPS -> APRS KISS.
+ * Set MODULATION to APRS KISS, otherwise the built-in APRS app takes the modem.
+ * 2 tunes 144.800 MHz. 3 tunes 144.390 MHz.
+ * * switches receive tones between 1200/1800 and 1200/2400.
+ * 0 clears the counters. 5 drops the link and starts advertising again.
+ * EXIT leaves the app running if MODULATION is APRS KISS.
+ *
+ * The phone:
+ * The radio shows up as UV5RKISS. The service is the same BLE KISS that aprs.fi uses.
+ * NA7Q's APRSdroid can read BLE KISS. ATAK's UV-PRO plugin wants classic
+ * Bluetooth serial, so ATAK is reached through APRSdroid and the APRS Import plugin.
+ * A connected phone can key the transmitter when the radio's checks allow it.
+ * Not tried on a radio.
+ */
+/* APRS KISS: a UV-5R Mini app that is a KISS TNC over Bluetooth LE.
+ *
+ * Radio to phone: a frame FSKRX_Poll accepts (FCS already removed) is wrapped as one KISS data
+ * frame and notified on the RX characteristic. The phone concatenates notifications.
+ * Phone to radio: a KISS data frame written to the TX characteristic is sent with RADIO_SendAfsk
+ * after RADIO_TxRefusal and RADIO_StartTx, so the radio's own TX lock still applies. The FCS is
+ * added here. The phone supplies the AX.25 header; this app does not insert a call sign.
+ *
+ * The service is the one aprs.fi documents (hessu/aprs-specs BLE-KISS-API):
+ *   00000001-ba2a-46c9-ae49-01b0961f68bb  service
+ *   00000002-ba2a-46c9-ae49-01b0961f68bb  TX, phone writes
+ *   00000003-ba2a-46c9-ae49-01b0961f68bb  RX, phone subscribes
+ * ATT MTU stays 23. The name in the advertising packet is UV5RKISS.
+ *
+ * KISS commands that stick: data, TX delay, persistence, slot time, full duplex.
+ * TX tail is stored and shown. The firmware always ends a frame with 3 flags, and that call is
+ * not something an app can change. SetHardware and Return are counted and ignored.
+ *
+ * A phone that connects can key the transmitter whenever the tuned channel passes the TX lock.
+ * Pairing is rejected so aprs.fi can connect without the radio's passkey.
+ */
+#include "app/userapp.h"
+#include "bt/bt.h"
+#include "radio/ax25.h"
+#include "radio/fskrx.h"
+#include "store/name.h"
+#include "kiss.h"
+#include "gatt_kiss.h"
+
+#define APP_MODE 1
+#define APP_BT 1
+#define APP_VERSION "1.0"
+#define APP_SYSTEM "1.0.22"
+#define APP_NEEDS "BT_Raw"
+#define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
+
+#define RING 512u
+#define MODE_KEY 0x41504B31u
+#define FREQ_EU 14480000u
+#define FREQ_US 14439000u
+
+enum { RK_ACL = 1, RK_UP = 2, RK_DOWN = 3 };
+
+typedef struct {
+	Kiss     kiss;
+	KissGatt gatt;
+	uint8_t  adv[31];
+	uint8_t  adv_len;
+	volatile uint32_t rr, rw;
+	uint8_t  ring[RING];
+	volatile uint8_t lost;
+	volatile uint8_t done;
+	uint8_t  sent, slack, up, modem, bt_ok, rxmode, warn;
+	uint16_t handle;
+	uint8_t  l2[64];
+	uint8_t  l2n;
+	uint8_t  pend[27];
+	uint8_t  pend_n;
+	uint16_t pend_cid;
+	uint8_t  ob[512];
+	uint16_t ob_n;
+	uint8_t  enc[KISS_ENCODE_MAX];
+	char     last[22];
+	char     why[22];
+	uint16_t nrx, ntx, ndeny, nmiss;
+	uint32_t csma_next, csma_start, tx_ms;
+	char     shown[8][22];
+	char     shown_right[8];
+} Work;
+
+static Work   *s_w;
+static uint8_t s_mode;
+
+_Static_assert(sizeof(Work) > 1024, "Work must be larger than the Bluetooth-heap filler");
+
+/* BTRAM is 0x3000..0xC000 (src/firmware.ld). A block there is wiped the next time Bluetooth starts.
+ * The block we keep has to land on the FM heap, which outlives that. */
+static int in_btram(const void *p)
+{
+	uintptr_t a = (uintptr_t)p;
+
+	return a >= 0x3000u && a < 0xC000u;
+}
+
+static Work *alloc_work(void)
+{
+	void *pad[40];
+	int n = 0, i;
+	Work *w;
+
+	for (i = 0; i < 40; i++) {
+		void *p = malloc(1024);
+
+		if (!p)
+			break;
+		if (!in_btram(p)) {
+			free(p);
+			break;
+		}
+		pad[n++] = p;
+	}
+	w = malloc(sizeof *w);
+	for (i = 0; i < n; i++)
+		free(pad[i]);
+	if (w && in_btram(w)) {
+		free(w);
+		return 0;
+	}
+	return w;
+}
+
+static void set_text(char *dst, unsigned cap, const char *src)
+{
+	unsigned i = 0;
+
+	if (!src)
+		src = "";
+	while (src[i] && i + 1u < cap) {
+		dst[i] = src[i];
+		i++;
+	}
+	while (i < cap)
+		dst[i++] = 0;
+}
+
+static void ring_put(Work *w, uint8_t kind, const uint8_t *p, unsigned n)
+{
+	uint32_t rw = w->rw, rr = w->rr;
+	unsigned i;
+
+	if (n > 31u || (uint32_t)(rw - rr) + 2u + n > RING) {
+		w->lost = 1;
+		return;
+	}
+	w->ring[rw++ & (RING - 1u)] = kind;
+	w->ring[rw++ & (RING - 1u)] = (uint8_t)n;
+	for (i = 0; i < n; i++)
+		w->ring[rw++ & (RING - 1u)] = p[i];
+	w->rw = rw;
+}
+
+/* The stored length, or 0 when the ring is empty. A record that does not fit sets kind to 0. */
+static unsigned ring_get(Work *w, uint8_t *kind, uint8_t *buf, unsigned max)
+{
+	uint32_t rr = w->rr, rw = w->rw;
+	unsigned n, i;
+
+	if (rr == rw)
+		return 0;
+	*kind = w->ring[rr++ & (RING - 1u)];
+	n = w->ring[rr++ & (RING - 1u)];
+	for (i = 0; i < n; i++) {
+		uint8_t b = w->ring[rr++ & (RING - 1u)];
+
+		if (i < max)
+			buf[i] = b;
+	}
+	w->rr = rr;
+	if (n > max) {
+		w->lost = 1;
+		*kind = 0;
+		return 1;
+	}
+	return n;
+}
+
+static bool on_acl(const uint8_t *p, uint16_t size)
+{
+	Work *w = gBtRaw.own;
+
+	if (!w)
+		return true;
+	if (size < 4u || size > 31u) {
+		w->lost = 1;
+		return true;
+	}
+	ring_put(w, RK_ACL, p, size);
+	return true;
+}
+
+static bool on_evt(const uint8_t *p, uint16_t n)
+{
+	Work *w = gBtRaw.own;
+
+	if (!w || !n)
+		return false;
+	if (p[0] == 0x13 && n >= 3u) {
+		unsigned i, c = p[2];
+
+		for (i = 0; i < c && 7u + 4u * i <= n; i++) {
+			const uint8_t *e = p + 3 + 4 * i;
+			uint16_t h = (uint16_t)((e[0] | (e[1] & 0x0Fu) << 8));
+
+			if (w->up && h == w->handle)
+				w->done = (uint8_t)(w->done + e[2]);
+		}
+		return true;
+	}
+	if (p[0] == 0x05 && n >= 6u) {
+		uint8_t b[2];
+
+		b[0] = p[3];
+		b[1] = p[4];
+		ring_put(w, RK_DOWN, b, 2);
+		return true;
+	}
+	if (p[0] == 0x3E && n >= 7u && p[2] == 0x01) {
+		uint8_t b[4];
+
+		if (p[3])
+			return true;                                 /* the link was not made */
+		b[0] = p[3];
+		b[1] = p[4];
+		b[2] = p[5];
+		b[3] = p[6];
+		ring_put(w, RK_UP, b, 4);
+		return true;
+	}
+	return false;
+}
+
+static const char *link_name(const Work *w)
+{
+	if (!w->bt_ok)
+		return "NO BT";
+	if (w->up && w->gatt.cccd)
+		return "KISS";
+	if (w->up)
+		return "LINK";
+	return "ADV";
+}
+
+static int room(Work *w)
+{
+	uint8_t out = (uint8_t)(w->sent - w->done);
+
+	if (w->slack > out)
+		w->slack = out;
+	if ((uint8_t)(out - w->slack) < 4u)
+		return 1;
+	if ((uint32_t)(gAppsUptimeMs - w->tx_ms) <= 1000u)
+		return 0;
+	w->slack++;
+	w->tx_ms = gAppsUptimeMs;
+	return 1;
+}
+
+static int send_l2(Work *w, uint16_t cid, const uint8_t *payload, unsigned n)
+{
+	uint8_t pkt[31];
+	unsigned total = 4u + n;
+
+	if (!w->up || n > 23u || total > 27u || !room(w))
+		return 0;
+	pkt[0] = (uint8_t)w->handle;
+	pkt[1] = (uint8_t)((w->handle >> 8) & 0x0Fu);          /* first packet, not flushable, as the firmware sends */
+	pkt[2] = (uint8_t)total;
+	pkt[3] = 0;
+	pkt[4] = (uint8_t)n;
+	pkt[5] = (uint8_t)(n >> 8);
+	pkt[6] = (uint8_t)cid;
+	pkt[7] = (uint8_t)(cid >> 8);
+	if (n)
+		memcpy(pkt + 8, payload, n);
+	le_hci_send_acl_packet(pkt, (uint16_t)(4u + total));
+	w->sent++;
+	w->tx_ms = gAppsUptimeMs;
+	return 1;
+}
+
+static void queue_or_send(Work *w, uint16_t cid, const uint8_t *p, unsigned n)
+{
+	if (!n || n > sizeof w->pend || w->pend_n)
+		return;
+	if (send_l2(w, cid, p, n))
+		return;
+	memcpy(w->pend, p, n);
+	w->pend_n = (uint8_t)n;
+	w->pend_cid = cid;
+}
+
+static int flush_pend(Work *w)
+{
+	if (!w->pend_n)
+		return 1;
+	if (!send_l2(w, w->pend_cid, w->pend, w->pend_n))
+		return 0;
+	w->pend_n = 0;
+	return 1;
+}
+
+static void on_phone(void *user, const uint8_t *p, unsigned n)
+{
+	Work *w = user;
+
+	if (w && n)
+		kiss_write(&w->kiss, p, n);
+}
+
+static void l2_in(Work *w, const uint8_t *f, unsigned n)
+{
+	uint16_t cid, len;
+	uint8_t rsp[23];
+	int rn;
+
+	if (n < 4u)
+		return;
+	len = (uint16_t)(f[0] | f[1] << 8);
+	cid = (uint16_t)(f[2] | f[3] << 8);
+	if (4u + len > n || len > 60u)
+		return;
+	f += 4;
+	if (cid == 4u) {
+		rn = kiss_gatt_att(&w->gatt, f, len, rsp, sizeof rsp, on_phone, w);
+		if (rn > 0)
+			queue_or_send(w, 4, rsp, (unsigned)rn);
+	} else if (cid == 6u) {
+		uint8_t fail[2] = { 5, 5 };
+
+		queue_or_send(w, 6, fail, 2);
+	} else if (cid == 5u && len >= 1u && !(f[0] & 1u)) {
+		uint8_t rej[6] = { 1, len >= 2u ? f[1] : 0, 2, 0, 0, 0 };
+
+		queue_or_send(w, 5, rej, 6);
+	}
+}
+
+static void acl_in(Work *w, const uint8_t *p, unsigned n)
+{
+	uint16_t handle = (uint16_t)((p[0] | p[1] << 8) & 0x0FFFu);
+	uint16_t flags = (uint16_t)(p[1] & 0x30u);
+	uint16_t len = (uint16_t)(p[2] | p[3] << 8);
+	const uint8_t *pl = p + 4;
+
+	if (!w->up || handle != w->handle)
+		return;
+	if (4u + len > n) {
+		w->l2n = 0;
+		return;
+	}
+	if (flags == 0x10u) {
+		if (!w->l2n || (unsigned)w->l2n + len > sizeof w->l2) {
+			w->l2n = 0;
+			return;
+		}
+		memcpy(w->l2 + w->l2n, pl, len);
+		w->l2n = (uint8_t)(w->l2n + len);
+	} else {
+		if (len > sizeof w->l2) {
+			w->l2n = 0;
+			return;
+		}
+		memcpy(w->l2, pl, len);
+		w->l2n = (uint8_t)len;
+	}
+	if (w->l2n >= 4u) {
+		unsigned want = 4u + (w->l2[0] | (w->l2[1] << 8));
+
+		if (w->l2n >= want) {
+			l2_in(w, w->l2, w->l2n);
+			w->l2n = 0;
+		}
+	}
+}
+
+static void link_down(Work *w, uint16_t handle)
+{
+	if (w->up && handle != w->handle)
+		return;
+	w->up = 0;
+	w->gatt.cccd = 0;
+	w->pend_n = 0;
+	w->l2n = 0;
+	gBtRaw.links = 0;
+	if (gBtRaw.acl == on_acl)
+		BT_Raw(true);
+}
+
+static void link_up(Work *w, uint16_t handle, uint8_t role)
+{
+	static const uint8_t ask[12] = { 0x12, 1, 8, 0, 24, 0, 40, 0, 0, 0, 0x90, 0x01 };
+
+	handle = (uint16_t)(handle & 0x0FFFu);
+	if (role != 1u || w->up) {
+		ll_hci_disconnect(handle, 0x13);
+		return;
+	}
+	w->handle = handle;
+	w->sent = w->done = w->slack = 0;
+	w->l2n = 0;
+	w->pend_n = 0;
+	w->ob_n = 0;
+	w->gatt.cccd = 0;
+	w->gatt.mtu = KISS_ATT_MTU;
+	kiss_parser_reset(&w->kiss);
+	w->up = 1;
+	gBtRaw.links = 1;
+	w->tx_ms = gAppsUptimeMs;
+	queue_or_send(w, 5, ask, sizeof ask);
+}
+
+static void pump_in(Work *w)
+{
+	if (w->lost) {
+		w->lost = 0;
+		w->l2n = 0;
+	}
+	if (!flush_pend(w))
+		return;
+	for (;;) {
+		uint8_t kind, buf[31];
+		unsigned n;
+
+		if (w->pend_n)
+			break;
+		n = ring_get(w, &kind, buf, sizeof buf);
+		if (!n)
+			break;
+		if (kind == RK_ACL)
+			acl_in(w, buf, n);
+		else if (kind == RK_UP)
+			link_up(w, (uint16_t)(buf[1] | buf[2] << 8), buf[3]);
+		else if (kind == RK_DOWN)
+			link_down(w, (uint16_t)(buf[0] | buf[1] << 8));
+	}
+}
+
+static void pump_out(Work *w)
+{
+	while (w->up && w->gatt.cccd && w->ob_n && !w->pend_n && room(w)) {
+		uint8_t att[23];
+		unsigned pn = kiss_gatt_notify(w->ob, w->ob_n, att, sizeof att);
+		unsigned took;
+
+		if (pn < 4u || pn - 3u > w->ob_n || !send_l2(w, 4, att, pn))
+			break;
+		took = pn - 3u;
+		{
+			unsigned i, left = w->ob_n - took;
+
+			for (i = 0; i < left; i++)
+				w->ob[i] = w->ob[took + i];
+			w->ob_n = (uint16_t)left;
+		}
+	}
+}
+
+static void heard(Work *w, const uint8_t *frame, unsigned len)
+{
+	char text[80];
+	unsigned n, i;
+
+	w->nrx++;
+	if (AX25_ToText(frame, len, text, sizeof text)) {
+		for (i = 0; text[i]; i++)
+			if (text[i] >= 'a' && text[i] <= 'z')
+				text[i] = (char)(text[i] - 32);
+		set_text(w->last, sizeof w->last, text);
+		if (s_mode)
+			APP_ModeSay(w->last, COLOR_RX);
+	} else {
+		set_text(w->last, sizeof w->last, "AX.25 FRAME");
+		if (s_mode)
+			APP_ModeSay(w->last, COLOR_RX);
+	}
+	if (!w->up || !w->gatt.cccd)
+		return;
+	n = kiss_encode(frame, len, w->enc, sizeof w->enc);
+	if (!n || (unsigned)w->ob_n + n > sizeof w->ob) {
+		w->nmiss++;
+		return;
+	}
+	memcpy(w->ob + w->ob_n, w->enc, n);
+	w->ob_n = (uint16_t)(w->ob_n + n);
+}
+
+static void poll_rx(Work *w)
+{
+	int i;
+
+	if (!w->modem)
+		return;
+	for (i = 0; i < 2; i++) {
+		const uint8_t *f = 0;
+		unsigned n = FSKRX_Poll(&f);
+
+		if (!n || !f)
+			break;
+		heard(w, f, n);
+	}
+}
+
+static void try_tx(Work *w)
+{
+	uint8_t frame[KISS_AIR_MAX];
+	unsigned n, pre;
+	const char *why;
+	uint16_t tone;
+	uint8_t pid;
+	int ok;
+
+	if (!kiss_pending(&w->kiss)) {
+		w->csma_start = 0;
+		return;
+	}
+	if (!w->csma_start) {
+		w->csma_start = gAppsUptimeMs ? gAppsUptimeMs : 1u;
+		w->csma_next = w->csma_start;
+	}
+	APP_OwnSide();
+	if (!kiss_csma(&w->kiss, RADIO_Carrier() ? 1 : 0, gAppsUptimeMs, w->csma_start, &w->csma_next, Random(256)))
+		return;
+	n = kiss_take(&w->kiss, frame, sizeof frame);
+	w->csma_start = 0;
+	if (!n)
+		return;
+	why = RADIO_TxRefusal();
+	if (why) {
+		w->ndeny++;
+		w->warn = 1;
+		set_text(w->why, sizeof w->why, why);
+		return;
+	}
+	pre = kiss_preamble_flags(w->kiss.txdelay_ms);
+	tone = gVfo.tx_tone;
+	pid = gVfo.ptt_id;
+	if (w->modem) {
+		FSKRX_Stop();
+		w->modem = 0;
+	}
+	gVfo.tx_tone = 0;
+	gVfo.ptt_id = 0;
+	ok = RADIO_StartTx();
+	if (ok) {
+		ok = RADIO_SendAfsk(frame, n, pre);
+		RADIO_EndTx();
+	}
+	gVfo.tx_tone = tone;
+	gVfo.ptt_id = pid;
+	FSKRX_Start(w->rxmode & 1u);
+	w->modem = 1;
+	if (ok) {
+		w->ntx++;
+		w->warn = 0;
+		set_text(w->why, sizeof w->why, "SENT");
+	} else {
+		w->ndeny++;
+		w->warn = 1;
+		why = RADIO_TxRefusal();
+		set_text(w->why, sizeof w->why, why ? why : "TX REFUSED");
+	}
+}
+
+static void work(Work *w)
+{
+	pump_in(w);
+	poll_rx(w);
+	try_tx(w);
+	if (flush_pend(w))
+		pump_out(w);
+}
+
+static void disarm(Work *w)
+{
+	gBtRaw.acl = 0;
+	gBtRaw.evt = 0;
+	gBtRaw.adv = 0;
+	gBtRaw.adv_len = 0;
+	gBtRaw.ver = 0;
+	gBtRaw.links = 0;
+	gBtRaw.own = 0;
+	if (w->up) {
+		ll_hci_disconnect(w->handle, 0x13);
+		w->up = 0;
+		w->gatt.cccd = 0;
+	}
+	BT_Raw(false);
+	w->bt_ok = 0;
+	if (w->modem) {
+		FSKRX_Stop();
+		w->modem = 0;
+	}
+}
+
+static int arm(Work *w)
+{
+	gBtRaw.adv = w->adv;
+	gBtRaw.adv_len = w->adv_len;
+	gBtRaw.addr = 0;
+	gBtRaw.ver = 1;
+	gBtRaw.acl = on_acl;
+	gBtRaw.evt = on_evt;
+	gBtRaw.own = w;
+	gBtRaw.links = w->up ? 1u : 0u;
+	if (!(BT_Caps() & BT_CAP_LE_DATA)) {
+		w->bt_ok = 0;
+		w->warn = 1;
+		set_text(w->why, sizeof w->why, "NO BLE");
+		return 0;
+	}
+	w->bt_ok = BT_Raw(true) ? 1u : 0u;
+	if (!w->bt_ok) {
+		w->warn = 1;
+		set_text(w->why, sizeof w->why, "BT FAILED");
+	}
+	return w->bt_ok;
+}
+
+static void ensure(Work *w)
+{
+	if (gBtRaw.acl != on_acl || gBtRaw.own != w)
+		arm(w);
+	if (!w->modem) {
+		FSKRX_Start(w->rxmode & 1u);
+		w->modem = 1;
+	}
+}
+
+static const StorageFeature_t *store(void)
+{
+	const StorageFeature_t *s = (const StorageFeature_t *)SYS_Feature(SYS_FEATURE_STORE, APPDATA_FEATURE_REV);
+
+	if (!s || s->size < sizeof *s || !s->load || !s->save)
+		return 0;
+	return s;
+}
+
+static void load_mode(Work *w)
+{
+	const StorageFeature_t *s = store();
+	uint8_t m = 0;
+
+	if (s && s->load(MODE_KEY, &m, 1) == 1u && m < 2u)
+		w->rxmode = m;
+}
+
+static void save_mode(Work *w)
+{
+	const StorageFeature_t *s = store();
+
+	if (s)
+		s->save(MODE_KEY, &w->rxmode, 1);
+}
+
+static void line_put(char dst[22], const char *src)
+{
+	int i = 0;
+
+	while (src[i] && i < 21) {
+		dst[i] = src[i];
+		i++;
+	}
+	while (i < 22)
+		dst[i++] = 0;
+}
+
+static int same_screen(const Work *w, char lines[8][22], const char *right)
+{
+	char tag[8];
+	int r, c;
+
+	set_text(tag, sizeof tag, right);
+	for (c = 0; c < 8; c++)
+		if (w->shown_right[c] != tag[c])
+			return 0;
+	for (r = 0; r < 8; r++)
+		for (c = 0; c < 22; c++)
+			if (w->shown[r][c] != lines[r][c])
+				return 0;
+	return 1;
+}
+
+static void draw(Work *w, int force)
+{
+	char b[40], lines[8][22];
+	char *o;
+	const char *right = link_name(w);
+	int r;
+
+	memset(lines, 0, sizeof lines);
+	o = APPS_FormatMhz(b, gVfo.freq);
+	o = Put(o, gVfo.narrow ? " N" : " W");
+	line_put(lines[0], b);
+	line_put(lines[1], w->rxmode ? "RX 1200/2400" : "RX 1200/1800");
+	o = Put(b, "TD");
+	o = PutInt(o, w->kiss.txdelay_ms);
+	o = Put(o, " P");
+	o = PutInt(o, w->kiss.persist);
+	o = Put(o, " SL");
+	o = PutInt(o, w->kiss.slot_ms);
+	if (w->kiss.fullduplex)
+		o = Put(o, " FD");
+	if (w->kiss.txtail_ms) {
+		o = Put(o, " TL");
+		PutInt(o, w->kiss.txtail_ms);
+	}
+	line_put(lines[2], b);
+	o = Put(b, "R");
+	o = PutInt(o, w->nrx);
+	o = Put(o, " T");
+	o = PutInt(o, w->ntx);
+	o = Put(o, " Y");
+	PutInt(o, w->ndeny);
+	line_put(lines[3], b);
+	o = Put(b, "D");
+	o = PutInt(o, w->kiss.drops);
+	o = Put(o, " M");
+	o = PutInt(o, w->nmiss);
+	o = Put(o, " I");
+	PutInt(o, w->kiss.ignored);
+	line_put(lines[4], b);
+	line_put(lines[5], w->last[0] ? w->last : "NO STATION YET");
+	line_put(lines[6], w->why[0] ? w->why : "READY");
+	line_put(lines[7], "2 144.800  3 144.390");
+	if (!force && same_screen(w, lines, right))
+		return;
+	Clear("APRS KISS", right);
+	for (r = 0; r < 8; r++) {
+		uint16_t color = COLOR_TEXT;
+
+		if (r == 5)
+			color = COLOR_RX;
+		else if (r == 6 && w->warn)
+			color = COLOR_WARN;
+		else if (r == 7)
+			color = COLOR_DIM;
+		Print(r, lines[r], color);
+	}
+	memcpy(w->shown, lines, sizeof w->shown);
+	set_text(w->shown_right, sizeof w->shown_right, right);
+}
+
+static void tune(Work *w, uint32_t hz)
+{
+	if (!APP_TuneFreq(hz)) {
+		w->warn = 1;
+		set_text(w->why, sizeof w->why, "OUT OF RANGE");
+		return;
+	}
+	gVfo.mod = MOD_FM;
+	gVfo.narrow = false;
+	gVfo.rx_tone = 0;
+	gVfo.tx_tone = 0;
+	gVfo.rx_only = false;
+	gVfo.wfm = false;
+	gVfo.tx_freq = 0;
+	RADIO_Apply();
+	if (w->modem) {
+		FSKRX_Stop();
+		FSKRX_Start(w->rxmode & 1u);
+	}
+	w->warn = 0;
+	set_text(w->why, sizeof w->why, hz == FREQ_EU ? "144.800" : "144.390");
+}
+
+static void behind(bool run)
+{
+	if (!s_w)
+		return;
+	if (!run) {
+		disarm(s_w);
+		return;
+	}
+	ensure(s_w);
+	work(s_w);
+}
+
+static void enter(void)
+{
+	s_mode = gAppMode ? 1u : 0u;
+	if (!s_w) {
+		Work *w = alloc_work();
+
+		if (!w)
+			return;
+		memset(w, 0, sizeof *w);
+		kiss_init(&w->kiss);
+		kiss_gatt_init(&w->gatt, gRadioName);
+		w->adv_len = (uint8_t)kiss_adv(w->adv);
+		set_text(w->why, sizeof w->why, "READY");
+		load_mode(w);
+		s_w = w;
+		arm(w);
+		FSKRX_Start(w->rxmode & 1u);
+		w->modem = 1;
+	}
+}
+
+static AppsResult_t key(KEY_Code_t k)
+{
+	if (k == KEY_EXIT)
+		return APPS_EXIT;
+	if (!s_w || KEY_IS_LONG(k))
+		return APPS_STAY;
+	if (k == KEY_STAR) {
+		s_w->rxmode ^= 1u;
+		save_mode(s_w);
+		if (s_w->modem) {
+			FSKRX_Stop();
+			FSKRX_Start(s_w->rxmode & 1u);
+		}
+		s_w->warn = 0;
+		set_text(s_w->why, sizeof s_w->why, s_w->rxmode ? "1200/2400" : "1200/1800");
+	} else if (k == KEY_0) {
+		s_w->nrx = s_w->ntx = s_w->ndeny = s_w->nmiss = 0;
+		s_w->kiss.drops = s_w->kiss.ignored = 0;
+		s_w->warn = 0;
+		set_text(s_w->why, sizeof s_w->why, "CLEARED");
+	} else if (k == KEY_2)
+		tune(s_w, FREQ_EU);
+	else if (k == KEY_3)
+		tune(s_w, FREQ_US);
+	else if (k == KEY_5) {
+		if (s_w->up) {
+			uint16_t h = s_w->handle;
+
+			s_w->up = 0;
+			s_w->gatt.cccd = 0;
+			gBtRaw.links = 0;
+			ll_hci_disconnect(h, 0x13);
+		}
+		if (arm(s_w)) {
+			s_w->warn = 0;
+			set_text(s_w->why, sizeof s_w->why, "ADVERTISE");
+		}
+	}
+	return APPS_STAY;
+}
+
+static AppsResult_t tick(bool full)
+{
+	if (!s_w) {
+		if (full) {
+			Clear("APRS KISS", "");
+			Print(3, "NO MEMORY", COLOR_WARN);
+		}
+		return APPS_STAY;
+	}
+	ensure(s_w);
+	work(s_w);
+	draw(s_w, full);
+	return APPS_STAY;
+}
+
+static void leave(void)
+{
+	if (!s_w || !APP_Background(behind)) {
+		if (s_w)
+			disarm(s_w);
+	}
+}
+
+USER_APP_RX("APRS KISS", enter, key, tick, leave,
+	"2  SET 144.800\n3  SET 144.390\n*  RX MODE\n0  CLEAR COUNTS\n5  ADVERTISE\nEXIT  STAYS ON\nPHONE CAN TRANSMIT");
