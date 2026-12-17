@@ -9,6 +9,18 @@ Both directions are in the app:
 
 The phone builds the AX.25 header. This app does not insert a call sign.
 
+
+## Branch static-addr: advertising address for Garmin watches (1.91)
+
+Bundle: `APRS-KISS-STATIC.app.txt`. Test with key 8 on the adv-variants build showed that a Garmin MARQ (Connect IQ) never lists the
+radio's connectable advertising, which uses a non-resolvable private address, but does list a public-type address.
+This build asks the system for another address through `gBtRaw.addr`: **8** cycles PUBLIC (2, default), STATIC (1, static
+random, this radio's own) and PRIVATE (0, as before). The bottom line shows the choice.
+
+Stock OpenUV ignores `gBtRaw.addr` (always PRIVATE). It needs the system change on
+https://github.com/runestone74/Open-UV5R-Mini/tree/static-app-address (one function in src/platform/jl_sdk/bt_le.c).
+Not tried on a radio.
+
 ## Install
 
 The app is built on the firmware's web page, not by flashing a system image.

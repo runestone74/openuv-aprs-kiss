@@ -12,6 +12,9 @@
  * 2 tunes 144.800 MHz. 3 tunes 144.390 MHz.
  * * switches receive tones between 1200/1800 and 1200/2400.
  * 0 clears the counters. 5 drops the link and starts advertising again.
+ * Branch static-addr: 8 cycles the advertising address the system is asked for (gBtRaw.addr):
+ * PUBLIC (2, the default), STATIC (1, static random) or PRIVATE (0, the old rotating one).
+ * Only a system with the static-app-address change uses it; older systems always use PRIVATE.
  * EXIT leaves the app running if MODULATION is APRS KISS.
  *
  * The phone:
@@ -61,7 +64,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.1"
+#define APP_VERSION "1.91"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -106,6 +109,7 @@ typedef struct {
 	uint8_t  sub_seen;
 	uint8_t  end_sent;                 /* the END frame went to this AGE client */
 	uint16_t nfwd;                     /* cached frames handed to a client */
+	uint8_t  addrmode;                 /* gBtRaw.addr: 0 private, 1 static random, 2 public (static-addr branch) */
 } Work;
 
 static Work   *s_w;
@@ -687,7 +691,7 @@ static int arm(Work *w)
 {
 	gBtRaw.adv = w->adv;
 	gBtRaw.adv_len = w->adv_len;
-	gBtRaw.addr = 0;
+	gBtRaw.addr = w->addrmode;
 	gBtRaw.ver = 1;
 	gBtRaw.acl = on_acl;
 	gBtRaw.evt = on_evt;
@@ -814,7 +818,7 @@ static void draw(Work *w, int force)
 	line_put(lines[4], b);
 	line_put(lines[5], w->last[0] ? w->last : "NO STATION YET");
 	line_put(lines[6], w->why[0] ? w->why : "READY");
-	line_put(lines[7], "2 144.800  3 144.390");
+	line_put(lines[7], w->addrmode == 2u ? "8 ADDR PUBLIC" : w->addrmode == 1u ? "8 ADDR STATIC" : "8 ADDR PRIVATE");
 	if (!force && same_screen(w, lines, right))
 		return;
 	Clear("APRS KISS", right);
@@ -880,6 +884,7 @@ static void enter(void)
 		kiss_init(&w->kiss);
 		kiss_gatt_init(&w->gatt, gRadioName);
 		w->adv_len = (uint8_t)kiss_adv(w->adv);
+		w->addrmode = 2;
 		set_text(w->why, sizeof w->why, "READY");
 		load_mode(w);
 		s_w = w;
@@ -913,7 +918,23 @@ static AppsResult_t key(KEY_Code_t k)
 		tune(s_w, FREQ_EU);
 	else if (k == KEY_3)
 		tune(s_w, FREQ_US);
-	else if (k == KEY_5) {
+	else if (k == KEY_8) {
+		/* The address is taken when advertising starts: cycle BT_Raw so the new one is used. */
+		s_w->addrmode = (uint8_t)((s_w->addrmode + 2u) % 3u);
+		if (s_w->up) {
+			uint16_t h = s_w->handle;
+
+			s_w->up = 0;
+			s_w->gatt.cccd = 0;
+			gBtRaw.links = 0;
+			ll_hci_disconnect(h, 0x13);
+		}
+		BT_Raw(false);
+		if (arm(s_w)) {
+			s_w->warn = 0;
+			set_text(s_w->why, sizeof s_w->why, s_w->addrmode == 2u ? "ADDR PUBLIC" : s_w->addrmode == 1u ? "ADDR STATIC" : "ADDR PRIVATE");
+		}
+	} else if (k == KEY_5) {
 		if (s_w->up) {
 			uint16_t h = s_w->handle;
 
@@ -954,4 +975,4 @@ static void leave(void)
 }
 
 USER_APP_RX("APRS KISS", enter, key, tick, leave,
-	"2  SET 144.800\n3  SET 144.390\n*  RX MODE\n0  CLEAR COUNTS\n5  ADVERTISE\nEXIT  STAYS ON\nPHONE CAN TRANSMIT");
+	"2  SET 144.800\n3  SET 144.390\n*  RX MODE\n0  CLEAR COUNTS\n5  ADVERTISE\n8  ADDRESS TYPE\nEXIT  STAYS ON");
