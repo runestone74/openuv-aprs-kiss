@@ -9,6 +9,35 @@ Both directions are in the app:
 
 The phone builds the AX.25 header. This app does not insert a call sign.
 
+
+## Branch adv-variants: advertising test build (1.90, diagnostic)
+
+Bundle for the app builder: `APRS-KISS-ADV.app.txt` (made with `python3 tools/make_bundle.py`). It is APRS KISS 1.1 plus
+number keys that switch the Bluetooth LE advertising, to find out why a Garmin MARQ never lists the radio
+while nRF Connect on a phone does. The bottom line of the screen shows the active variant; the line
+above it shows `ADV Vn LEN nn` after a switch. The right corner says `BCN` while a beacon variant runs.
+
+| Key | Variant | Bytes | Kind | Address |
+|-----|---------|-------|------|---------|
+| 1 | V1 flags + 128-bit UUID + name (normal) | 31 | connectable ADV_IND | firmware's random non-resolvable, new every 15 min |
+| 4 | V2 flags + name UV5RKISS | 13 | connectable ADV_IND | same |
+| 6 | V3 flags + 128-bit UUID | 21 | connectable ADV_IND | same |
+| 7 | V4 UUID + name, no flags | 28 | connectable ADV_IND | same |
+| 8 | V5 as V1, beacon | 31 | non-connectable (BT_LeAdvStart, 100 ms) | controller address, type public |
+| 9 | V6 as V2, beacon | 13 | non-connectable (BT_LeAdvStart, 100 ms) | same |
+
+5 advertises the current variant again (drops a link first). 2, 3, *, 0 and EXIT work as before.
+The app starts in V1. Beacon variants are dropped when the app is stopped.
+
+What an app cannot change (OpenUV system 1.0.22, src/platform/jl_sdk/bt_le.c): the connectable advertising
+(gBtRaw) always uses the rotating non-resolvable random address and an empty scan response;
+`gBtRaw.addr` is documented but not read by the firmware; there is no API for a static random address or for
+scan response data. The only other address an app can reach is the beacon's (BT_LeAdvStart), which is not
+connectable. If the watch only sees V5/V6, connectable advertising needs a static address, which is an
+OpenUV firmware change.
+
+Built with tools/site_build.mjs (9292 bytes); host tests pass. Not installed or tried on a radio.
+
 ## Install
 
 The app is built on the firmware's web page, not by flashing a system image.

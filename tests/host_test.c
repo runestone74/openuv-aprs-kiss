@@ -194,6 +194,31 @@ static void on_kiss(void *user, const uint8_t *p, unsigned n)
 	kiss_write(user, p, n);
 }
 
+/* Diagnostic layouts (adv-variants branch): lengths, and every AD structure ends exactly at the end. */
+static void test_adv_variants(void)
+{
+	static const unsigned want[5] = { 31, 31, 13, 21, 28 };
+	uint8_t b[31];
+	unsigned v, n, i;
+
+	for (v = 1; v <= 4; v++) {
+		n = kiss_adv_variant(b, v);
+		check(n == want[v], "variant length");
+		for (i = 0; i < n; i += 1u + b[i])
+			check(b[i] >= 1 && i + 1u + b[i] <= n, "variant AD fits");
+		check(i == n, "variant AD walk ends at the end");
+	}
+	n = kiss_adv_variant(b, 1);
+	{
+		uint8_t f[31];
+		check(n == kiss_adv(f) && memcmp(b, f, n) == 0, "variant 1 is the normal advert");
+	}
+	n = kiss_adv_variant(b, 2);
+	check(b[3] == 9 && b[4] == 0x09 && memcmp(b + 5, "UV5RKISS", 8) == 0, "variant 2 is flags + name");
+	n = kiss_adv_variant(b, 4);
+	check(b[0] == 17 && b[1] == 0x07 && memcmp(b + 2, KISS_UUID_SVC, 16) == 0, "variant 4 starts with the UUID");
+}
+
 static void test_gatt(void)
 {
 	KissGatt g;
@@ -309,6 +334,7 @@ static void test_gatt(void)
 	check(rsp[0] == 2 && rsp[1] == 0x01 && rsp[2] == 0x06, "flags");
 	check(memcmp(rsp + 5, KISS_UUID_SVC, 16) == 0, "the service UUID is in the advert");
 	check(memcmp(rsp + 23, "UV5RKISS", 8) == 0, "the advert name is UV5RKISS");
+	test_adv_variants();
 }
 
 static void mkframe(uint8_t *f, unsigned n, uint8_t seed)

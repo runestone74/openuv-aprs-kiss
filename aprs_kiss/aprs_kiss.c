@@ -12,6 +12,13 @@
  * 2 tunes 144.800 MHz. 3 tunes 144.390 MHz.
  * * switches receive tones between 1200/1800 and 1200/2400.
  * 0 clears the counters. 5 drops the link and starts advertising again.
+ * Diagnostic build (branch adv-variants), advertising variants, shown on the bottom line:
+ *   1 V1 full 31 bytes, connectable (normal)    4 V2 flags + name, connectable
+ *   6 V3 flags + UUID, connectable              7 V4 UUID + name, no flags, connectable
+ *   8 V5 full 31 bytes as a non-connectable beacon (BT_LeAdvStart, public address type)
+ *   9 V6 flags + name as a non-connectable beacon
+ * Connectable variants use the firmware's rotating non-resolvable random address and no scan
+ * response: an app cannot change either. The beacon uses the controller's own address instead.
  * EXIT leaves the app running if MODULATION is APRS KISS.
  *
  * The phone:
@@ -61,7 +68,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.1"
+#define APP_VERSION "1.90"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -106,6 +113,8 @@ typedef struct {
 	uint8_t  sub_seen;
 	uint8_t  end_sent;                 /* the END frame went to this AGE client */
 	uint16_t nfwd;                     /* cached frames handed to a client */
+	uint8_t  advv;                     /* diagnostic advertising variant 1..6 (adv-variants branch) */
+	uint8_t  beacon;                   /* 1: the variant runs as a BT_LeAdvStart beacon */
 } Work;
 
 static Work   *s_w;
@@ -263,6 +272,8 @@ static const char *link_name(const Work *w)
 {
 	if (!w->bt_ok)
 		return "NO BT";
+	if (w->beacon)
+		return "BCN";
 	if (w->up && w->gatt.cccd)
 		return "KISS";
 	if (w->up)
@@ -663,6 +674,13 @@ static void work(Work *w)
 
 static void disarm(Work *w)
 {
+	if (w->beacon) {
+		/* The beacon is not kept while the app is stopped. The buffer already holds the
+		 * matching connectable layout (V5 -> V1, V6 -> V2) for the next arm(). */
+		BT_LeAdvStop();
+		w->beacon = 0;
+		w->advv = w->advv == 6u ? 2u : 1u;
+	}
 	gBtRaw.acl = 0;
 	gBtRaw.evt = 0;
 	gBtRaw.adv = 0;
@@ -715,6 +733,54 @@ static void ensure(Work *w)
 		FSKRX_Start(w->rxmode & 1u);
 		w->modem = 1;
 	}
+}
+
+static void drop_link(Work *w)
+{
+	if (w->up) {
+		uint16_t h = w->handle;
+
+		w->up = 0;
+		w->gatt.cccd = 0;
+		gBtRaw.links = 0;
+		ll_hci_disconnect(h, 0x13);
+	}
+}
+
+/* Switches to advertising variant v (1..6). Variants 1-4 are connectable through gBtRaw; the
+ * firmware only copies the data when advertising starts, so BT_Raw is cycled to take the new
+ * bytes. Variants 5-6 run as a non-connectable beacon, which pauses the gBtRaw advertising. */
+static void set_adv(Work *w, uint8_t v)
+{
+	char b[22];
+	char *o;
+
+	if (v < 1u || v > 6u)
+		v = 1u;
+	drop_link(w);
+	w->advv = v;
+	w->adv_len = (uint8_t)kiss_adv_variant(w->adv, v == 5u ? 1u : v == 6u ? 2u : v);
+	BT_LeAdvStop();
+	w->beacon = 0;
+	if (v >= 5u) {
+		if (!(BT_Caps() & BT_CAP_LE_ADV) || !BT_LeAdvStart(w->adv, w->adv_len, 100u)) {
+			w->warn = 1;
+			set_text(w->why, sizeof w->why, "NO BEACON");
+			return;
+		}
+		w->beacon = 1;
+		w->bt_ok = 1;
+	} else {
+		BT_Raw(false);
+		if (!arm(w))
+			return;
+	}
+	w->warn = 0;
+	o = Put(b, "ADV V");
+	o = PutInt(o, v);
+	o = Put(o, " LEN ");
+	PutInt(o, w->adv_len);
+	set_text(w->why, sizeof w->why, b);
 }
 
 static const StorageFeature_t *store(void)
@@ -771,6 +837,22 @@ static int same_screen(const Work *w, char lines[8][22], const char *right)
 	return 1;
 }
 
+/* The bottom line: which advertising variant is on (adv-variants branch). */
+static const char *adv_text(uint8_t v)
+{
+	static const char *const T[7] = {
+		"V? UNKNOWN",
+		"V1 FULL CONN RND",
+		"V2 NAME CONN RND",
+		"V3 UUID CONN RND",
+		"V4 NOFLAG CONN RND",
+		"V5 FULL BCN PUB",
+		"V6 NAME BCN PUB",
+	};
+
+	return v <= 6u ? T[v] : T[0];
+}
+
 static void draw(Work *w, int force)
 {
 	char b[40], lines[8][22];
@@ -814,7 +896,7 @@ static void draw(Work *w, int force)
 	line_put(lines[4], b);
 	line_put(lines[5], w->last[0] ? w->last : "NO STATION YET");
 	line_put(lines[6], w->why[0] ? w->why : "READY");
-	line_put(lines[7], "2 144.800  3 144.390");
+	line_put(lines[7], adv_text(w->advv));
 	if (!force && same_screen(w, lines, right))
 		return;
 	Clear("APRS KISS", right);
@@ -880,6 +962,7 @@ static void enter(void)
 		kiss_init(&w->kiss);
 		kiss_gatt_init(&w->gatt, gRadioName);
 		w->adv_len = (uint8_t)kiss_adv(w->adv);
+		w->advv = 1;
 		set_text(w->why, sizeof w->why, "READY");
 		load_mode(w);
 		s_w = w;
@@ -913,20 +996,20 @@ static AppsResult_t key(KEY_Code_t k)
 		tune(s_w, FREQ_EU);
 	else if (k == KEY_3)
 		tune(s_w, FREQ_US);
-	else if (k == KEY_5) {
-		if (s_w->up) {
-			uint16_t h = s_w->handle;
-
-			s_w->up = 0;
-			s_w->gatt.cccd = 0;
-			gBtRaw.links = 0;
-			ll_hci_disconnect(h, 0x13);
-		}
-		if (arm(s_w)) {
-			s_w->warn = 0;
-			set_text(s_w->why, sizeof s_w->why, "ADVERTISE");
-		}
-	}
+	else if (k == KEY_5)
+		set_adv(s_w, s_w->advv);          /* drop the link, advertise the current variant again */
+	else if (k == KEY_1)
+		set_adv(s_w, 1);
+	else if (k == KEY_4)
+		set_adv(s_w, 2);
+	else if (k == KEY_6)
+		set_adv(s_w, 3);
+	else if (k == KEY_7)
+		set_adv(s_w, 4);
+	else if (k == KEY_8)
+		set_adv(s_w, 5);
+	else if (k == KEY_9)
+		set_adv(s_w, 6);
 	return APPS_STAY;
 }
 
@@ -954,4 +1037,4 @@ static void leave(void)
 }
 
 USER_APP_RX("APRS KISS", enter, key, tick, leave,
-	"2  SET 144.800\n3  SET 144.390\n*  RX MODE\n0  CLEAR COUNTS\n5  ADVERTISE\nEXIT  STAYS ON\nPHONE CAN TRANSMIT");
+	"1 V1 FULL  4 V2 NAME\n6 V3 UUID  7 V4 NOFLAG\n8 V5 BCN  9 V6 BCN NAME\n2 144.800  3 144.390\n*  RX MODE  0 CLEAR\n5  ADVERTISE AGAIN\nEXIT  STAYS ON");

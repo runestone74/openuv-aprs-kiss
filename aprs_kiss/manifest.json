@@ -1,7 +1,7 @@
 {
   "name": "APRS KISS",
-  "title": "APRS KISS",
-  "version": "1.1",
+  "title": "APRS KISS (adv test)",
+  "version": "1.90",
   "category": "Digital",
   "description": "A KISS TNC over Bluetooth LE. Heard AX.25 frames go to the phone, and KISS frames from the phone are transmitted through the radio's own checks.",
   "system": "1.0.22",

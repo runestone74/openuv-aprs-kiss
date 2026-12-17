@@ -390,3 +390,36 @@ unsigned kiss_adv(uint8_t out[31])
 	memcpy(out + 23, name, 8);
 	return 31;
 }
+
+/* Diagnostic advertising layouts (branch adv-variants), to find what a Garmin watch scanner accepts.
+ * 1: flags + 128-bit service UUID + name (the normal 31 bytes, same as kiss_adv)
+ * 2: flags + name only (13 bytes)
+ * 3: flags + 128-bit service UUID only (21 bytes)
+ * 4: 128-bit service UUID + name, without the flags AD (28 bytes)
+ * Anything else gives layout 1. Returns the length. */
+unsigned kiss_adv_variant(uint8_t out[31], unsigned v)
+{
+	static const char name[] = "UV5RKISS";
+	unsigned n = 0;
+
+	if (v < 1u || v > 4u)
+		return kiss_adv(out);
+	if (v != 4u) {
+		out[n++] = 2;
+		out[n++] = 0x01;
+		out[n++] = 0x06;
+	}
+	if (v != 2u) {
+		out[n++] = 17;
+		out[n++] = 0x07;
+		memcpy(out + n, KISS_UUID_SVC, 16);
+		n += 16;
+	}
+	if (v != 3u) {
+		out[n++] = 9;
+		out[n++] = 0x09;
+		memcpy(out + n, name, 8);
+		n += 8;
+	}
+	return n;
+}

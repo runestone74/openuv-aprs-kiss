@@ -63,5 +63,7 @@ unsigned kiss_l2cap(uint16_t cid, const uint8_t *payload, unsigned n,
 /* Connectable advertising: flags, the KISS service UUID, and the name UV5RKISS.
  * Exactly 31 bytes, which is the legacy advertising limit. */
 unsigned kiss_adv(uint8_t out[31]);
+/* Diagnostic layouts 1..4 for the adv-variants branch (gatt_kiss.c). */
+unsigned kiss_adv_variant(uint8_t out[31], unsigned v);
 
 #endif
