@@ -21,6 +21,21 @@ Stock OpenUV ignores `gBtRaw.addr` (always PRIVATE). It needs the system change 
 https://github.com/runestone74/Open-UV5R-Mini/tree/static-app-address (one function in src/platform/jl_sdk/bt_le.c).
 Not tried on a radio.
 
+## Telemetry for the Garmin watch app (1.92)
+
+A client that writes KISS SetHardware "TEL" (C0 06 54 45 4C C0) gets the radio's battery and signal strength: one frame at
+once and then one every 30 s while it stays subscribed. Writing "TEL" again asks for one at once.
+
+    C0 06 'T' 'E' 'L' <battery mV, 16 bits> <battery %, 0..100> <RSSI now, raw 16 bits>
+                      <RSSI of the last frame heard, raw 16 bits, 0 none yet> <seconds since that frame, 16 bits, capped> C0
+
+16-bit values are big endian and the frame is KISS-escaped like any other. Raw RSSI is the radio's own scale:
+dBm = raw / 2 - 160. The level of the last frame is read right after the modem hands the frame over, while the carrier is
+normally still up. The values come from the app API (BATTERY_Millivolts, BATTERY_Percent, RADIO_Rssi). Clients that never
+ask, such as aprs.fi and APRSdroid, never get a TEL frame, so nothing changes for them, and the watch app works with 1.91 as
+before (it just shows no radio battery). The counters line shows "TEL n" once frames have been sent.
+Built with the app builder's toolchain (tools/site_build.mjs); not tried on a radio.
+
 ## Install
 
 The app is built on the firmware's web page, not by flashing a system image.

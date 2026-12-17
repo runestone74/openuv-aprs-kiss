@@ -52,6 +52,9 @@
  * clients just receive the frames. An AGE client also gets one SetHardware "END" frame once the
  * cache is empty, so a client with a short time budget (a watch background task) can disconnect. The ring lives in Work, on the FM heap, and is lost when the
  * mode ends or the radio is switched off.
+ *
+ * Telemetry (1.92): a client that writes SetHardware "TEL" gets battery and RSSI frames, at once and every 30 s
+ * (kiss.h). Opt-in like AGE, so other clients never see them.
  */
 #include "app/userapp.h"
 #include "bt/bt.h"
@@ -64,7 +67,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.91"
+#define APP_VERSION "1.92"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -73,6 +76,8 @@
 /* After a client subscribes, cached frames wait this long for a SetHardware "AGE" request before they
  * are sent without AGE frames. A client that writes "AGE" before it subscribes gets them at once. */
 #define CACHE_HOLD_MS 1500u
+/* A client that asked for TEL frames gets one this often (kiss.h). */
+#define TEL_EVERY_MS 30000u
 #define MODE_KEY 0x41504B31u
 #define FREQ_EU 14480000u
 #define FREQ_US 14439000u
@@ -110,6 +115,10 @@ typedef struct {
 	uint8_t  end_sent;                 /* the END frame went to this AGE client */
 	uint16_t nfwd;                     /* cached frames handed to a client */
 	uint8_t  addrmode;                 /* gBtRaw.addr: 0 private, 1 static random, 2 public (static-addr branch) */
+	uint16_t rssi_last;                /* raw RSSI right after the last frame was heard, 0 none yet (1.92) */
+	uint32_t rssi_ms;                  /* when that was */
+	uint32_t tel_ms;                   /* when the last TEL frame was queued */
+	uint16_t ntel;                     /* TEL frames queued */
 } Work;
 
 static Work   *s_w;
@@ -438,6 +447,8 @@ static void link_up(Work *w, uint16_t handle, uint8_t role)
 	w->gatt.mtu = KISS_ATT_MTU;
 	kiss_parser_reset(&w->kiss);
 	w->kiss.age = 0;                       /* each client asks for AGE frames itself */
+	w->kiss.tel = 0;                       /* and for TEL frames */
+	w->kiss.tel_ask = 0;
 	w->sub_seen = 0;
 	w->end_sent = 0;
 	w->up = 1;
@@ -498,6 +509,11 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 	unsigned n, i;
 
 	w->nrx++;
+	/* The carrier is normally still there right after the frame: its level is the frame's signal strength. */
+	w->rssi_last = RADIO_Rssi();
+	if (!w->rssi_last)
+		w->rssi_last = 1;
+	w->rssi_ms = gAppsUptimeMs;
 	if (AX25_ToText(frame, len, text, sizeof text)) {
 		for (i = 0; text[i]; i++)
 			if (text[i] >= 'a' && text[i] <= 'z')
@@ -576,6 +592,29 @@ static void pump_cache(Work *w)
 		fcache_pop(&w->cache);
 		w->nfwd++;
 	}
+}
+
+/* Battery and RSSI for a client that asked for TEL frames: at once after the request, then every TEL_EVERY_MS. */
+static void pump_tel(Work *w)
+{
+	uint8_t t[KISS_TEL_LEN * 2u + 3u];
+	uint32_t last_s = 65535u;
+	unsigned n;
+
+	if (!w->up || !w->gatt.cccd || !w->kiss.tel)
+		return;
+	if (!w->kiss.tel_ask && (uint32_t)(gAppsUptimeMs - w->tel_ms) < TEL_EVERY_MS)
+		return;
+	if (w->rssi_last)
+		last_s = (uint32_t)(gAppsUptimeMs - w->rssi_ms) / 1000u;
+	n = kiss_encode_tel(BATTERY_Millivolts(), BATTERY_Percent(), RADIO_Rssi(), w->rssi_last, last_s, t, sizeof t);
+	if (!n || (unsigned)w->ob_n + n > sizeof w->ob)
+		return;                            /* the buffer is full: try again on the next pass */
+	memcpy(w->ob + w->ob_n, t, n);
+	w->ob_n = (uint16_t)(w->ob_n + n);
+	w->tel_ms = gAppsUptimeMs;
+	w->kiss.tel_ask = 0;
+	w->ntel++;
 }
 
 static void poll_rx(Work *w)
@@ -661,6 +700,7 @@ static void work(Work *w)
 	poll_rx(w);
 	try_tx(w);
 	pump_cache(w);
+	pump_tel(w);
 	if (flush_pend(w))
 		pump_out(w);
 }
@@ -814,7 +854,11 @@ static void draw(Work *w, int force)
 	o = Put(o, " M");
 	o = PutInt(o, w->nmiss);
 	o = Put(o, " I");
-	PutInt(o, w->kiss.ignored);
+	o = PutInt(o, w->kiss.ignored);
+	if (w->ntel) {
+		o = Put(o, " TEL");
+		PutInt(o, w->ntel);
+	}
 	line_put(lines[4], b);
 	line_put(lines[5], w->last[0] ? w->last : "NO STATION YET");
 	line_put(lines[6], w->why[0] ? w->why : "READY");

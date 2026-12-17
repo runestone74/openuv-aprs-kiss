@@ -428,6 +428,28 @@ static void test_age(void)
 	check(k.age == 1, "AGE: request split across two writes");
 }
 
+static void test_tel(void)
+{
+	Kiss k;
+	uint8_t out[40];
+	static const uint8_t ask[] = { KISS_FEND, 0x06, 'T', 'E', 'L', KISS_FEND };
+	static const uint8_t want[] = { KISS_FEND, 0x06, 'T', 'E', 'L', 0x1D, 0xB0, 87, 0x00, 0x8C, 0x01, 0x04, 0x00, 0x2A, KISS_FEND };
+	unsigned n;
+
+	kiss_init(&k);
+	check(k.tel == 0 && k.tel_ask == 0, "TEL: off until asked");
+	feed(&k, ask, sizeof ask);
+	check(k.tel == 1 && k.tel_ask == 1 && k.age == 0 && k.ignored == 0, "TEL: SetHardware TEL turns TEL frames on");
+	/* 7600 mV, 87 %, RSSI raw 140 (-90 dBm) now, 260 (-30 dBm) at the last frame, 42 s ago */
+	n = kiss_encode_tel(7600, 87, 140, 260, 42, out, sizeof out);
+	check(n == sizeof want, "TEL: frame length");
+	check_mem(out, want, sizeof want, "TEL: frame bytes");
+	n = kiss_encode_tel(0xC0DB, 100, 0, 0, 100000u, out, sizeof out);
+	check(n == 3u + KISS_TEL_LEN + 2u && out[5] == KISS_FESC && out[6] == KISS_TFEND && out[7] == KISS_FESC
+	      && out[8] == KISS_TFESC && out[n - 3] == 0xFF && out[n - 2] == 0xFF, "TEL: escaped, age capped");
+	check(kiss_encode_tel(1, 1, 1, 1, 1, out, 8) == 0, "TEL: short buffer refused");
+}
+
 int main(void)
 {
 	test_fcs();
@@ -439,6 +461,7 @@ int main(void)
 	test_gatt();
 	test_fcache();
 	test_age();
+	test_tel();
 	if (fails) {
 		fprintf(stderr, "%d failed\n", fails);
 		return 1;

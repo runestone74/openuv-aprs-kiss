@@ -58,7 +58,11 @@ static void finish(Kiss *k)
 			/* "AGE": the client understands AGE frames before cached data (see kiss.h) */
 			if (k->n == 3u && k->hw[0] == 'A' && k->hw[1] == 'G' && k->hw[2] == 'E')
 				k->age = 1;
-			else
+			/* "TEL": the client wants battery and RSSI frames, and one now (see kiss.h) */
+			else if (k->n == 3u && k->hw[0] == 'T' && k->hw[1] == 'E' && k->hw[2] == 'L') {
+				k->tel = 1;
+				k->tel_ask = 1;
+			} else
 				k->ignored++;
 			break;
 		default:            k->ignored++; break;
@@ -257,4 +261,26 @@ unsigned kiss_encode_end(uint8_t *out, unsigned max)
 	static const uint8_t p[3] = { 'E', 'N', 'D' };
 
 	return kiss_encode_cmd(KISS_SETHW, p, 3u, out, max);
+}
+
+unsigned kiss_encode_tel(uint16_t mv, uint8_t pct, uint16_t rssi, uint16_t rssi_last, uint32_t last_s,
+                         uint8_t *out, unsigned max)
+{
+	uint8_t p[KISS_TEL_LEN];
+
+	if (last_s > 65535u)
+		last_s = 65535u;
+	p[0] = 'T';
+	p[1] = 'E';
+	p[2] = 'L';
+	p[3] = (uint8_t)(mv >> 8);
+	p[4] = (uint8_t)mv;
+	p[5] = pct;
+	p[6] = (uint8_t)(rssi >> 8);
+	p[7] = (uint8_t)rssi;
+	p[8] = (uint8_t)(rssi_last >> 8);
+	p[9] = (uint8_t)rssi_last;
+	p[10] = (uint8_t)(last_s >> 8);
+	p[11] = (uint8_t)last_s;
+	return kiss_encode_cmd(KISS_SETHW, p, KISS_TEL_LEN, out, max);
 }

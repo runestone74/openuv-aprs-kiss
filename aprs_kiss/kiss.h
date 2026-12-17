@@ -39,6 +39,14 @@
  * come after that without an AGE frame. Clients that never ask (aprs.fi, APRSdroid) never see either. */
 #define KISS_AGE_LEN 5u
 
+/* Telemetry (1.92), opt-in the same way: a client that writes SetHardware "TEL" gets one frame at once and then one
+ * every 30 s while it stays subscribed:
+ *   C0 06 'T' 'E' 'L' <battery mV, 16 bits> <battery percent 0..100> <RSSI now, raw 16 bits>
+ *                     <RSSI of the last frame heard, raw 16 bits, 0 = none yet> <seconds since that frame, 16 bits> C0
+ * All 16-bit values big endian, then KISS-escaped. Raw RSSI is the radio's own: dBm = raw / 2 - 160. Writing "TEL"
+ * again asks for a frame at once. Clients that never ask (aprs.fi, APRSdroid, older watch apps) never see it. */
+#define KISS_TEL_LEN 12u
+
 typedef struct {
 	uint16_t txdelay_ms;
 	uint8_t  persist;
@@ -52,6 +60,8 @@ typedef struct {
 	uint8_t  cmd, param;
 	uint8_t  hw[4];                                    /* first bytes of a SetHardware payload */
 	uint8_t  age;                                      /* 1: the client asked for AGE frames (SetHardware "AGE") */
+	uint8_t  tel;                                      /* 1: the client asked for TEL frames (SetHardware "TEL") */
+	uint8_t  tel_ask;                                  /* 1: a TEL frame is due at once */
 	uint16_t n;
 	uint8_t  buf[KISS_PAYLOAD_MAX];
 	uint8_t  qh, qn;
@@ -75,6 +85,9 @@ unsigned kiss_encode_cmd(uint8_t cmd, const uint8_t *p, unsigned n, uint8_t *out
 unsigned kiss_encode_age(uint32_t age_s, uint8_t *out, unsigned max);
 /* The END frame described above. 0 if it does not fit. */
 unsigned kiss_encode_end(uint8_t *out, unsigned max);
+/* The TEL frame described above. 0 if it does not fit. */
+unsigned kiss_encode_tel(uint16_t mv, uint8_t pct, uint16_t rssi, uint16_t rssi_last, uint32_t last_s,
+                         uint8_t *out, unsigned max);
 /* Flags before the frame. 1 flag is 8 bits at 1200 bit/s, about 6.7 ms. */
 unsigned kiss_preamble_flags(uint16_t txdelay_ms);
 /* 1: key the transmitter. roll is 0..255. *next is the following CSMA check. */
