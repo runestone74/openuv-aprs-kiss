@@ -42,6 +42,14 @@
  *
  * A phone that connects can key the transmitter whenever the tuned channel passes the TX lock.
  * Pairing is rejected so aprs.fi can connect without the radio's passkey.
+ *
+ * Store and forward (1.1): while no client is subscribed, heard frames go into a 2 KB RAM ring
+ * (fcache.c), oldest dropped when full, exact duplicates within 30 s dropped. When a client
+ * subscribes they are notified oldest first. A client that writes KISS SetHardware "AGE" gets an
+ * AGE frame (SetHardware, "AGE" + seconds) before each cached frame, so it can date them; other
+ * clients just receive the frames. An AGE client also gets one SetHardware "END" frame once the
+ * cache is empty, so a client with a short time budget (a watch background task) can disconnect. The ring lives in Work, on the FM heap, and is lost when the
+ * mode ends or the radio is switched off.
  */
 #include "app/userapp.h"
 #include "bt/bt.h"
@@ -50,15 +58,19 @@
 #include "store/name.h"
 #include "kiss.h"
 #include "gatt_kiss.h"
+#include "fcache.h"
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.0"
+#define APP_VERSION "1.1"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
 
 #define RING 512u
+/* After a client subscribes, cached frames wait this long for a SetHardware "AGE" request before they
+ * are sent without AGE frames. A client that writes "AGE" before it subscribes gets them at once. */
+#define CACHE_HOLD_MS 1500u
 #define MODE_KEY 0x41504B31u
 #define FREQ_EU 14480000u
 #define FREQ_US 14439000u
@@ -90,6 +102,11 @@ typedef struct {
 	uint32_t csma_next, csma_start, tx_ms;
 	char     shown[8][22];
 	char     shown_right[8];
+	FCache   cache;                    /* heard while no client was subscribed (fcache.h) */
+	uint32_t sub_ms;                   /* when the client subscribed */
+	uint8_t  sub_seen;
+	uint8_t  end_sent;                 /* the END frame went to this AGE client */
+	uint16_t nfwd;                     /* cached frames handed to a client */
 } Work;
 
 static Work   *s_w;
@@ -417,6 +434,9 @@ static void link_up(Work *w, uint16_t handle, uint8_t role)
 	w->gatt.cccd = 0;
 	w->gatt.mtu = KISS_ATT_MTU;
 	kiss_parser_reset(&w->kiss);
+	w->kiss.age = 0;                       /* each client asks for AGE frames itself */
+	w->sub_seen = 0;
+	w->end_sent = 0;
 	w->up = 1;
 	gBtRaw.links = 1;
 	w->tx_ms = gAppsUptimeMs;
@@ -487,8 +507,11 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 		if (s_mode)
 			APP_ModeSay(w->last, COLOR_RX);
 	}
-	if (!w->up || !w->gatt.cccd)
+	/* Nobody subscribed, or older frames are still waiting: keep it, so the order stays as heard. */
+	if (!w->up || !w->gatt.cccd || w->cache.count) {
+		fcache_put(&w->cache, frame, len, gAppsUptimeMs);
 		return;
+	}
 	n = kiss_encode(frame, len, w->enc, sizeof w->enc);
 	if (!n || (unsigned)w->ob_n + n > sizeof w->ob) {
 		w->nmiss++;
@@ -496,6 +519,60 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 	}
 	memcpy(w->ob + w->ob_n, w->enc, n);
 	w->ob_n = (uint16_t)(w->ob_n + n);
+}
+
+/* Hand cached frames to a subscribed client, oldest first, as far as the outgoing buffer has room.
+ * A client that asked for AGE frames gets one before each cached frame (kiss.h). */
+static void pump_cache(Work *w)
+{
+	uint8_t frame[KISS_PAYLOAD_MAX];
+	uint8_t age[KISS_AGE_LEN * 2u + 3u];
+
+	if (!w->up || !w->gatt.cccd) {
+		w->sub_seen = 0;
+		return;
+	}
+	if (!w->sub_seen) {
+		w->sub_seen = 1;
+		w->sub_ms = gAppsUptimeMs;
+	}
+	if (!w->cache.count) {
+		/* An AGE client is told once per subscription that the cache is empty, so it can disconnect. */
+		if (w->kiss.age && !w->end_sent) {
+			unsigned an = kiss_encode_end(age, sizeof age);
+
+			if (an && (unsigned)w->ob_n + an <= sizeof w->ob) {
+				memcpy(w->ob + w->ob_n, age, an);
+				w->ob_n = (uint16_t)(w->ob_n + an);
+				w->end_sent = 1;
+			}
+		}
+		return;
+	}
+	if (!w->kiss.age && (uint32_t)(gAppsUptimeMs - w->sub_ms) < CACHE_HOLD_MS)
+		return;
+	while (w->cache.count) {
+		uint32_t t = 0;
+		unsigned n = fcache_peek(&w->cache, frame, sizeof frame, &t), an = 0, en;
+
+		if (!n)
+			continue;                  /* too long: fcache_peek dropped it */
+		en = kiss_encode(frame, n, w->enc, sizeof w->enc);
+		if (!en) {
+			fcache_pop(&w->cache);
+			continue;
+		}
+		if (w->kiss.age)
+			an = kiss_encode_age((uint32_t)(gAppsUptimeMs - t) / 1000u, age, sizeof age);
+		if ((unsigned)w->ob_n + an + en > sizeof w->ob)
+			break;                     /* the rest goes as notifications drain the buffer */
+		memcpy(w->ob + w->ob_n, age, an);
+		w->ob_n = (uint16_t)(w->ob_n + an);
+		memcpy(w->ob + w->ob_n, w->enc, en);
+		w->ob_n = (uint16_t)(w->ob_n + en);
+		fcache_pop(&w->cache);
+		w->nfwd++;
+	}
 }
 
 static void poll_rx(Work *w)
@@ -580,6 +657,7 @@ static void work(Work *w)
 	pump_in(w);
 	poll_rx(w);
 	try_tx(w);
+	pump_cache(w);
 	if (flush_pend(w))
 		pump_out(w);
 }
@@ -724,7 +802,9 @@ static void draw(Work *w, int force)
 	o = Put(o, " T");
 	o = PutInt(o, w->ntx);
 	o = Put(o, " Y");
-	PutInt(o, w->ndeny);
+	o = PutInt(o, w->ndeny);
+	o = Put(o, " C");
+	PutInt(o, w->cache.count);
 	line_put(lines[3], b);
 	o = Put(b, "D");
 	o = PutInt(o, w->kiss.drops);
@@ -876,6 +956,7 @@ static void leave(void)
 
 USER_APP_RX("APRS KISS", enter, key, tick, leave,
 	"2  SET 144.800\n3  SET 144.390\n*  RX MODE\n0  CLEAR COUNTS\n5  ADVERTISE\nEXIT  STAYS ON\nPHONE CAN TRANSMIT");
+
 //@file kiss.c
 /* KISS encoder and decoder.
  * Frames start and end with 0xC0. 0xC0 and 0xDB inside a frame are escaped.
@@ -933,6 +1014,13 @@ static void finish(Kiss *k)
 		case KISS_SLOTTIME: if (k->n >= 1u) k->slot_ms = (uint16_t)k->param * 10u; break;
 		case KISS_TXTAIL:   if (k->n >= 1u) k->txtail_ms = (uint16_t)k->param * 10u; break;
 		case KISS_FULLDUP:  if (k->n >= 1u) k->fullduplex = k->param ? 1u : 0u; break;
+		case KISS_SETHW:
+			/* "AGE": the client understands AGE frames before cached data (see kiss.h) */
+			if (k->n == 3u && k->hw[0] == 'A' && k->hw[1] == 'G' && k->hw[2] == 'E')
+				k->age = 1;
+			else
+				k->ignored++;
+			break;
 		default:            k->ignored++; break;
 		}
 		return;
@@ -986,11 +1074,14 @@ static void byte_in(Kiss *k, uint8_t b)
 			k->over = 1;
 		else
 			k->buf[k->n++] = b;
-	} else if (k->n == 0u) {
-		k->param = b;
-		k->n = 1;
-	} else if (k->n < 255u)
-		k->n++;
+	} else {
+		if (k->n < sizeof k->hw)
+			k->hw[k->n] = b;
+		if (k->n == 0u)
+			k->param = b;
+		if (k->n < 255u)
+			k->n++;
+	}
 }
 
 unsigned kiss_write(Kiss *k, const uint8_t *p, unsigned n)
@@ -1080,6 +1171,54 @@ int kiss_csma(const Kiss *k, int carrier, uint32_t now, uint32_t start,
 	*next = now + slot;
 	return 0;
 }
+
+unsigned kiss_encode_cmd(uint8_t cmd, const uint8_t *p, unsigned n, uint8_t *out, unsigned max)
+{
+	unsigned o = 0, i;
+
+	if (max < 3u)
+		return 0;
+	out[o++] = KISS_FEND;
+	out[o++] = (uint8_t)(cmd & 0x0Fu);
+	for (i = 0; i < n; i++) {
+		uint8_t b = p[i];
+
+		if (b == KISS_FEND || b == KISS_FESC) {
+			if (o + 3u > max)
+				return 0;
+			out[o++] = KISS_FESC;
+			out[o++] = b == KISS_FEND ? KISS_TFEND : KISS_TFESC;
+		} else {
+			if (o + 2u > max)
+				return 0;
+			out[o++] = b;
+		}
+	}
+	out[o++] = KISS_FEND;
+	return o;
+}
+
+unsigned kiss_encode_age(uint32_t age_s, uint8_t *out, unsigned max)
+{
+	uint8_t p[KISS_AGE_LEN];
+
+	if (age_s > 65535u)
+		age_s = 65535u;
+	p[0] = 'A';
+	p[1] = 'G';
+	p[2] = 'E';
+	p[3] = (uint8_t)(age_s >> 8);
+	p[4] = (uint8_t)age_s;
+	return kiss_encode_cmd(KISS_SETHW, p, KISS_AGE_LEN, out, max);
+}
+
+unsigned kiss_encode_end(uint8_t *out, unsigned max)
+{
+	static const uint8_t p[3] = { 'E', 'N', 'D' };
+
+	return kiss_encode_cmd(KISS_SETHW, p, 3u, out, max);
+}
+
 //@file gatt_kiss.c
 /* Bluetooth Low Energy service for KISS.
  * Service 00000001-ba2a-46c9-ae49-01b0961f68bb.
@@ -1473,6 +1612,118 @@ unsigned kiss_adv(uint8_t out[31])
 	memcpy(out + 23, name, 8);
 	return 31;
 }
+
+//@file fcache.c
+/* Store-and-forward cache for heard AX.25 frames. See fcache.h. */
+#include "fcache.h"
+
+static uint8_t at(const FCache *c, unsigned off)
+{
+	return c->buf[off % FCACHE_BYTES];
+}
+
+static void put_at(FCache *c, unsigned off, uint8_t b)
+{
+	c->buf[off % FCACHE_BYTES] = b;
+}
+
+static unsigned rec_len(const FCache *c, unsigned off)
+{
+	return (unsigned)at(c, off) | (unsigned)at(c, off + 1u) << 8;
+}
+
+static uint32_t rec_time(const FCache *c, unsigned off)
+{
+	return (uint32_t)at(c, off + 2u) | (uint32_t)at(c, off + 3u) << 8 |
+	       (uint32_t)at(c, off + 4u) << 16 | (uint32_t)at(c, off + 5u) << 24;
+}
+
+void fcache_init(FCache *c)
+{
+	c->head = c->used = c->count = c->dropped = c->dupes = 0;
+}
+
+/* 1 if the record at off holds exactly this frame */
+static int same(const FCache *c, unsigned off, const uint8_t *frame, unsigned n)
+{
+	unsigned i;
+
+	if (rec_len(c, off) != n)
+		return 0;
+	for (i = 0; i < n; i++)
+		if (at(c, off + FCACHE_HDR + i) != frame[i])
+			return 0;
+	return 1;
+}
+
+int fcache_put(FCache *c, const uint8_t *frame, unsigned n, uint32_t now_ms)
+{
+	unsigned need = FCACHE_HDR + n, off, i;
+
+	if (!n || n > FCACHE_FRAME_MAX || need > FCACHE_BYTES)
+		return 0;
+	/* exact duplicate heard within the window: keep the first one */
+	off = c->head;
+	for (i = 0; i < c->count; i++) {
+		unsigned len = rec_len(c, off);
+
+		if (same(c, off, frame, n) && (uint32_t)(now_ms - rec_time(c, off)) < FCACHE_DUPE_MS) {
+			c->dupes++;
+			return 0;
+		}
+		off += FCACHE_HDR + len;
+	}
+	while (c->used + need > FCACHE_BYTES && c->count) {
+		fcache_pop(c);
+		c->dropped++;
+	}
+	off = (unsigned)c->head + c->used;
+	put_at(c, off, (uint8_t)n);
+	put_at(c, off + 1u, (uint8_t)(n >> 8));
+	put_at(c, off + 2u, (uint8_t)now_ms);
+	put_at(c, off + 3u, (uint8_t)(now_ms >> 8));
+	put_at(c, off + 4u, (uint8_t)(now_ms >> 16));
+	put_at(c, off + 5u, (uint8_t)(now_ms >> 24));
+	for (i = 0; i < n; i++)
+		put_at(c, off + FCACHE_HDR + i, frame[i]);
+	c->used = (uint16_t)(c->used + need);
+	c->count++;
+	return 1;
+}
+
+unsigned fcache_peek(FCache *c, uint8_t *out, unsigned max, uint32_t *t_ms)
+{
+	unsigned n, i;
+
+	if (!c->count)
+		return 0;
+	n = rec_len(c, c->head);
+	if (n > max) {
+		fcache_pop(c);
+		c->dropped++;
+		return 0;
+	}
+	if (t_ms)
+		*t_ms = rec_time(c, c->head);
+	for (i = 0; i < n; i++)
+		out[i] = at(c, c->head + FCACHE_HDR + i);
+	return n;
+}
+
+void fcache_pop(FCache *c)
+{
+	unsigned len;
+
+	if (!c->count)
+		return;
+	len = FCACHE_HDR + rec_len(c, c->head);
+	c->head = (uint16_t)((c->head + len) % FCACHE_BYTES);
+	c->used = (uint16_t)(c->used - len);
+	c->count--;
+	if (!c->count)
+		c->head = c->used = 0;
+}
+
 //@file kiss.h
 /* Shared KISS definitions for aprs_kiss.c and kiss.c. */
 /* KISS (AX.25 TNC) codec for the UV-5R Mini APRS bridge.
@@ -1507,6 +1758,14 @@ unsigned kiss_adv(uint8_t out[31])
 #define KISS_AIR_SLOTS   2u
 #define KISS_ENCODE_MAX  (KISS_PAYLOAD_MAX * 2u + 3u)
 
+/* Radio-to-client extension, opt-in only: a client that writes SetHardware with the 3-byte payload
+ * "AGE" gets, before every frame that was cached while nobody was subscribed, one SetHardware frame
+ * C0 06 'A' 'G' 'E' <age in seconds, 16 bits big endian, capped at 65535> C0. The age is how long ago
+ * the following data frame was heard. When the cache is empty (at once, if nothing was cached) the
+ * client gets one C0 06 'E' 'N' 'D' C0 per subscription. Live frames heard while it stays connected
+ * come after that without an AGE frame. Clients that never ask (aprs.fi, APRSdroid) never see either. */
+#define KISS_AGE_LEN 5u
+
 typedef struct {
 	uint16_t txdelay_ms;
 	uint8_t  persist;
@@ -1518,6 +1777,8 @@ typedef struct {
 	uint16_t ignored;                                  /* SetHardware, Return, anything else */
 	uint8_t  in, got, esc, over, bad;
 	uint8_t  cmd, param;
+	uint8_t  hw[4];                                    /* first bytes of a SetHardware payload */
+	uint8_t  age;                                      /* 1: the client asked for AGE frames (SetHardware "AGE") */
 	uint16_t n;
 	uint8_t  buf[KISS_PAYLOAD_MAX];
 	uint8_t  qh, qn;
@@ -1535,6 +1796,12 @@ int      kiss_pending(const Kiss *k);
 unsigned kiss_take(Kiss *k, uint8_t *out, unsigned max);
 /* One KISS data frame around an FCS-less AX.25 frame. 0 if it does not fit. */
 unsigned kiss_encode(const uint8_t *frame, unsigned n, uint8_t *out, unsigned max);
+/* One KISS frame with any command byte (port 0). 0 if it does not fit. */
+unsigned kiss_encode_cmd(uint8_t cmd, const uint8_t *p, unsigned n, uint8_t *out, unsigned max);
+/* The AGE frame described above, for a frame heard age_s seconds ago. 0 if it does not fit. */
+unsigned kiss_encode_age(uint32_t age_s, uint8_t *out, unsigned max);
+/* The END frame described above. 0 if it does not fit. */
+unsigned kiss_encode_end(uint8_t *out, unsigned max);
 /* Flags before the frame. 1 flag is 8 bits at 1200 bit/s, about 6.7 ms. */
 unsigned kiss_preamble_flags(uint16_t txdelay_ms);
 /* 1: key the transmitter. roll is 0..255. *next is the following CSMA check. */
@@ -1542,6 +1809,7 @@ int      kiss_csma(const Kiss *k, int carrier, uint32_t now, uint32_t start,
                    uint32_t *next, int roll);
 
 #endif
+
 //@file gatt_kiss.h
 /* Shared definition of the BLE KISS service. */
 /* BLE KISS GATT server, the service aprs.fi and Mobilinkd use.
@@ -1610,11 +1878,54 @@ unsigned kiss_l2cap(uint16_t cid, const uint8_t *payload, unsigned n,
 unsigned kiss_adv(uint8_t out[31]);
 
 #endif
+
+//@file fcache.h
+/* Store-and-forward cache for heard AX.25 frames.
+ *
+ * While no BLE client is subscribed, frames the modem hears are kept here in a small RAM ring
+ * and handed to the client, oldest first, once it has connected and subscribed. When the ring
+ * is full the oldest frames are dropped to make room. An exact copy of a frame already in the
+ * ring that arrives within FCACHE_DUPE_MS is dropped (APRS digipeaters repeat the same packet).
+ *
+ * Each record is: length (2 bytes, little endian), heard time (4 bytes, gAppsUptimeMs, little
+ * endian), then the FCS-less AX.25 frame. No radio and no Bluetooth in here: the app and the host
+ * test both call it. Nothing survives a power cycle or leaving the mode.
+ */
+#ifndef APRS_KISS_FCACHE_H
+#define APRS_KISS_FCACHE_H
+
+#include <stdint.h>
+
+#define FCACHE_BYTES   2048u                 /* about 25 typical APRS position frames */
+#define FCACHE_HDR     6u
+#define FCACHE_DUPE_MS 30000u                /* the usual APRS duplicate window */
+#define FCACHE_FRAME_MAX 240u                /* KISS_PAYLOAD_MAX: longer frames cannot be KISS-encoded here anyway */
+
+typedef struct {
+	uint16_t head;                           /* offset of the oldest record */
+	uint16_t used;                           /* bytes in use, records are contiguous modulo FCACHE_BYTES */
+	uint16_t count;                          /* records in the ring */
+	uint16_t dropped;                        /* oldest records dropped for room */
+	uint16_t dupes;                          /* exact duplicates not stored */
+	uint8_t  buf[FCACHE_BYTES];
+} FCache;
+
+void     fcache_init(FCache *c);
+/* Store a heard frame. 0: not stored (too long, or a duplicate), 1: stored. */
+int      fcache_put(FCache *c, const uint8_t *frame, unsigned n, uint32_t now_ms);
+/* The oldest record: copies the frame into out and returns its length, with its heard time in
+ * *t_ms. 0 if the ring is empty or max is too short (that record is then dropped). Does not remove it. */
+unsigned fcache_peek(FCache *c, uint8_t *out, unsigned max, uint32_t *t_ms);
+/* Remove the oldest record. */
+void     fcache_pop(FCache *c);
+
+#endif
+
 //@file manifest.json
 {
   "name": "APRS KISS",
   "title": "APRS KISS",
-  "version": "1.0",
+  "version": "1.1",
   "category": "Digital",
   "description": "A KISS TNC over Bluetooth LE. Heard AX.25 frames go to the phone, and KISS frames from the phone are transmitted through the radio's own checks.",
   "system": "1.0.22",
@@ -1622,9 +1933,12 @@ unsigned kiss_adv(uint8_t out[31]);
     "aprs_kiss.c",
     "kiss.c",
     "gatt_kiss.c",
+    "fcache.c",
     "kiss.h",
-    "gatt_kiss.h"
+    "gatt_kiss.h",
+    "fcache.h"
   ],
   "needs": "BT_Raw",
   "warning": "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
 }
+
