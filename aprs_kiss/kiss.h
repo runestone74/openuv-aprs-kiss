@@ -31,6 +31,14 @@
 #define KISS_AIR_SLOTS   2u
 #define KISS_ENCODE_MAX  (KISS_PAYLOAD_MAX * 2u + 3u)
 
+/* Radio-to-client extension, opt-in only: a client that writes SetHardware with the 3-byte payload
+ * "AGE" gets, before every frame that was cached while nobody was subscribed, one SetHardware frame
+ * C0 06 'A' 'G' 'E' <age in seconds, 16 bits big endian, capped at 65535> C0. The age is how long ago
+ * the following data frame was heard. When the cache is empty (at once, if nothing was cached) the
+ * client gets one C0 06 'E' 'N' 'D' C0 per subscription. Live frames heard while it stays connected
+ * come after that without an AGE frame. Clients that never ask (aprs.fi, APRSdroid) never see either. */
+#define KISS_AGE_LEN 5u
+
 typedef struct {
 	uint16_t txdelay_ms;
 	uint8_t  persist;
@@ -42,6 +50,8 @@ typedef struct {
 	uint16_t ignored;                                  /* SetHardware, Return, anything else */
 	uint8_t  in, got, esc, over, bad;
 	uint8_t  cmd, param;
+	uint8_t  hw[4];                                    /* first bytes of a SetHardware payload */
+	uint8_t  age;                                      /* 1: the client asked for AGE frames (SetHardware "AGE") */
 	uint16_t n;
 	uint8_t  buf[KISS_PAYLOAD_MAX];
 	uint8_t  qh, qn;
@@ -59,6 +69,12 @@ int      kiss_pending(const Kiss *k);
 unsigned kiss_take(Kiss *k, uint8_t *out, unsigned max);
 /* One KISS data frame around an FCS-less AX.25 frame. 0 if it does not fit. */
 unsigned kiss_encode(const uint8_t *frame, unsigned n, uint8_t *out, unsigned max);
+/* One KISS frame with any command byte (port 0). 0 if it does not fit. */
+unsigned kiss_encode_cmd(uint8_t cmd, const uint8_t *p, unsigned n, uint8_t *out, unsigned max);
+/* The AGE frame described above, for a frame heard age_s seconds ago. 0 if it does not fit. */
+unsigned kiss_encode_age(uint32_t age_s, uint8_t *out, unsigned max);
+/* The END frame described above. 0 if it does not fit. */
+unsigned kiss_encode_end(uint8_t *out, unsigned max);
 /* Flags before the frame. 1 flag is 8 bits at 1200 bit/s, about 6.7 ms. */
 unsigned kiss_preamble_flags(uint16_t txdelay_ms);
 /* 1: key the transmitter. roll is 0..255. *next is the following CSMA check. */

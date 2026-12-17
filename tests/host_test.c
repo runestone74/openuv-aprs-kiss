@@ -3,6 +3,7 @@
  */
 #include "kiss.h"
 #include "gatt_kiss.h"
+#include "fcache.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -310,6 +311,123 @@ static void test_gatt(void)
 	check(memcmp(rsp + 23, "UV5RKISS", 8) == 0, "the advert name is UV5RKISS");
 }
 
+static void mkframe(uint8_t *f, unsigned n, uint8_t seed)
+{
+	unsigned i;
+
+	for (i = 0; i < n; i++)
+		f[i] = (uint8_t)(seed + i);
+}
+
+static void test_fcache(void)
+{
+	static FCache c;
+	uint8_t f[240], out[240];
+	uint32_t t = 0;
+	unsigned n, i, stored = 0;
+
+	fcache_init(&c);
+	check(fcache_peek(&c, out, sizeof out, &t) == 0, "cache: empty peek");
+	mkframe(f, 60, 1);
+	check(fcache_put(&c, f, 60, 1000) == 1, "cache: first frame stored");
+	check(fcache_put(&c, f, 60, 5000) == 0 && c.dupes == 1, "cache: exact duplicate within 30 s dropped");
+	check(fcache_put(&c, f, 60, 40000) == 1 && c.count == 2, "cache: same frame after 30 s kept");
+	n = fcache_peek(&c, out, sizeof out, &t);
+	check(n == 60 && t == 1000 && !memcmp(out, f, 60), "cache: oldest first, with its heard time");
+	fcache_pop(&c);
+	n = fcache_peek(&c, out, sizeof out, &t);
+	check(n == 60 && t == 40000, "cache: second record");
+	fcache_pop(&c);
+	check(c.count == 0 && c.used == 0, "cache: empty after pops");
+	check(fcache_put(&c, f, 0, 1) == 0 && fcache_put(&c, f, 241, 1) == 0, "cache: empty and oversized frames refused");
+
+	/* fill past capacity: the oldest go, the newest stay, and records wrap around the ring */
+	fcache_init(&c);
+	for (i = 0; i < 100; i++) {
+		mkframe(f, 70, (uint8_t)i);
+		stored += (unsigned)fcache_put(&c, f, 70, i * 100000u);
+	}
+	check(stored == 100, "cache: 100 distinct frames accepted");
+	check(c.count == FCACHE_BYTES / 76u, "cache: holds as many 70-byte frames as fit");
+	check(c.dropped == 100u - c.count, "cache: oldest dropped for room");
+	check(c.used <= FCACHE_BYTES, "cache: never over capacity");
+	{
+		unsigned first = 100u - c.count, k = first;
+
+		while (c.count) {
+			n = fcache_peek(&c, out, sizeof out, &t);
+			mkframe(f, 70, (uint8_t)k);
+			if (n != 70 || t != k * 100000u || memcmp(out, f, 70)) {
+				check(0, "cache: wrapped records come back intact and in order");
+				break;
+			}
+			fcache_pop(&c);
+			k++;
+		}
+		check(k == 100, "cache: all remaining records read back");
+	}
+	/* mixed sizes wrap correctly */
+	fcache_init(&c);
+	for (i = 0; i < 300; i++) {
+		unsigned len = 16u + (i * 37u) % 220u;
+
+		mkframe(f, len, (uint8_t)(i * 7u));
+		fcache_put(&c, f, len, i * 40000u);
+		check(c.used <= FCACHE_BYTES, "cache: mixed sizes stay within capacity");
+	}
+	n = 0;
+	while (c.count) {
+		unsigned len;
+
+		i = 0;
+		len = fcache_peek(&c, out, sizeof out, &t);
+		i = t / 40000u;
+		mkframe(f, 16u + (i * 37u) % 220u, (uint8_t)(i * 7u));
+		if (len != 16u + (i * 37u) % 220u || memcmp(out, f, len))
+			n++;
+		fcache_pop(&c);
+	}
+	check(n == 0, "cache: mixed-size records intact after wrap");
+}
+
+static void test_age(void)
+{
+	Kiss k;
+	uint8_t out[32];
+	static const uint8_t ask[] = { KISS_FEND, 0x06, 'A', 'G', 'E', KISS_FEND };
+	static const uint8_t other[] = { KISS_FEND, 0x06, 'A', 'G', 'X', KISS_FEND };
+	static const uint8_t want[] = { KISS_FEND, 0x06, 'A', 'G', 'E', 0x01, 0x2C, KISS_FEND };
+	static const uint8_t want_esc[] = { KISS_FEND, 0x06, 'A', 'G', 'E', KISS_FESC, KISS_TFEND, KISS_FESC, KISS_TFESC, KISS_FEND };
+	static const uint8_t want_cap[] = { KISS_FEND, 0x06, 'A', 'G', 'E', 0xFF, 0xFF, KISS_FEND };
+	unsigned n;
+
+	kiss_init(&k);
+	feed(&k, other, sizeof other);
+	check(k.age == 0 && k.ignored == 1, "AGE: another SetHardware payload is ignored");
+	feed(&k, ask, sizeof ask);
+	check(k.age == 1, "AGE: SetHardware AGE turns AGE frames on");
+	n = kiss_encode_age(300, out, sizeof out);
+	check(n == sizeof want, "AGE: frame length");
+	check_mem(out, want, sizeof want, "AGE: 300 s");
+	n = kiss_encode_age(0xC0DBu, out, sizeof out);
+	check(n == sizeof want_esc, "AGE: escaped length");
+	check_mem(out, want_esc, sizeof want_esc, "AGE: C0 and DB in the age are escaped");
+	n = kiss_encode_age(100000u, out, sizeof out);
+	check_mem(out, want_cap, sizeof want_cap, "AGE: capped at 65535 s");
+	check(kiss_encode_age(1, out, 4) == 0, "AGE: short buffer refused");
+	{
+		static const uint8_t end[] = { KISS_FEND, 0x06, 'E', 'N', 'D', KISS_FEND };
+
+		n = kiss_encode_end(out, sizeof out);
+		check(n == sizeof end, "END: frame length");
+		check_mem(out, end, sizeof end, "END: frame bytes");
+	}
+	kiss_init(&k);
+	feed(&k, ask, 3);
+	feed(&k, ask + 3, 3);
+	check(k.age == 1, "AGE: request split across two writes");
+}
+
 int main(void)
 {
 	test_fcs();
@@ -319,6 +437,8 @@ int main(void)
 	test_preamble();
 	test_csma();
 	test_gatt();
+	test_fcache();
+	test_age();
 	if (fails) {
 		fprintf(stderr, "%d failed\n", fails);
 		return 1;

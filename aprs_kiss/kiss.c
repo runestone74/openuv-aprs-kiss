@@ -54,6 +54,13 @@ static void finish(Kiss *k)
 		case KISS_SLOTTIME: if (k->n >= 1u) k->slot_ms = (uint16_t)k->param * 10u; break;
 		case KISS_TXTAIL:   if (k->n >= 1u) k->txtail_ms = (uint16_t)k->param * 10u; break;
 		case KISS_FULLDUP:  if (k->n >= 1u) k->fullduplex = k->param ? 1u : 0u; break;
+		case KISS_SETHW:
+			/* "AGE": the client understands AGE frames before cached data (see kiss.h) */
+			if (k->n == 3u && k->hw[0] == 'A' && k->hw[1] == 'G' && k->hw[2] == 'E')
+				k->age = 1;
+			else
+				k->ignored++;
+			break;
 		default:            k->ignored++; break;
 		}
 		return;
@@ -107,11 +114,14 @@ static void byte_in(Kiss *k, uint8_t b)
 			k->over = 1;
 		else
 			k->buf[k->n++] = b;
-	} else if (k->n == 0u) {
-		k->param = b;
-		k->n = 1;
-	} else if (k->n < 255u)
-		k->n++;
+	} else {
+		if (k->n < sizeof k->hw)
+			k->hw[k->n] = b;
+		if (k->n == 0u)
+			k->param = b;
+		if (k->n < 255u)
+			k->n++;
+	}
 }
 
 unsigned kiss_write(Kiss *k, const uint8_t *p, unsigned n)
@@ -200,4 +210,51 @@ int kiss_csma(const Kiss *k, int carrier, uint32_t now, uint32_t start,
 		return 1;
 	*next = now + slot;
 	return 0;
+}
+
+unsigned kiss_encode_cmd(uint8_t cmd, const uint8_t *p, unsigned n, uint8_t *out, unsigned max)
+{
+	unsigned o = 0, i;
+
+	if (max < 3u)
+		return 0;
+	out[o++] = KISS_FEND;
+	out[o++] = (uint8_t)(cmd & 0x0Fu);
+	for (i = 0; i < n; i++) {
+		uint8_t b = p[i];
+
+		if (b == KISS_FEND || b == KISS_FESC) {
+			if (o + 3u > max)
+				return 0;
+			out[o++] = KISS_FESC;
+			out[o++] = b == KISS_FEND ? KISS_TFEND : KISS_TFESC;
+		} else {
+			if (o + 2u > max)
+				return 0;
+			out[o++] = b;
+		}
+	}
+	out[o++] = KISS_FEND;
+	return o;
+}
+
+unsigned kiss_encode_age(uint32_t age_s, uint8_t *out, unsigned max)
+{
+	uint8_t p[KISS_AGE_LEN];
+
+	if (age_s > 65535u)
+		age_s = 65535u;
+	p[0] = 'A';
+	p[1] = 'G';
+	p[2] = 'E';
+	p[3] = (uint8_t)(age_s >> 8);
+	p[4] = (uint8_t)age_s;
+	return kiss_encode_cmd(KISS_SETHW, p, KISS_AGE_LEN, out, max);
+}
+
+unsigned kiss_encode_end(uint8_t *out, unsigned max)
+{
+	static const uint8_t p[3] = { 'E', 'N', 'D' };
+
+	return kiss_encode_cmd(KISS_SETHW, p, 3u, out, max);
 }

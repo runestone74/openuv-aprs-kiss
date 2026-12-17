@@ -1,2 +1,3 @@
 tests/host_test
 *.o
+tools/*.bin

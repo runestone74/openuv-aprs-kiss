@@ -41,6 +41,14 @@
  *
  * A phone that connects can key the transmitter whenever the tuned channel passes the TX lock.
  * Pairing is rejected so aprs.fi can connect without the radio's passkey.
+ *
+ * Store and forward (1.1): while no client is subscribed, heard frames go into a 2 KB RAM ring
+ * (fcache.c), oldest dropped when full, exact duplicates within 30 s dropped. When a client
+ * subscribes they are notified oldest first. A client that writes KISS SetHardware "AGE" gets an
+ * AGE frame (SetHardware, "AGE" + seconds) before each cached frame, so it can date them; other
+ * clients just receive the frames. An AGE client also gets one SetHardware "END" frame once the
+ * cache is empty, so a client with a short time budget (a watch background task) can disconnect. The ring lives in Work, on the FM heap, and is lost when the
+ * mode ends or the radio is switched off.
  */
 #include "app/userapp.h"
 #include "bt/bt.h"
@@ -49,15 +57,19 @@
 #include "store/name.h"
 #include "kiss.h"
 #include "gatt_kiss.h"
+#include "fcache.h"
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.0"
+#define APP_VERSION "1.1"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
 
 #define RING 512u
+/* After a client subscribes, cached frames wait this long for a SetHardware "AGE" request before they
+ * are sent without AGE frames. A client that writes "AGE" before it subscribes gets them at once. */
+#define CACHE_HOLD_MS 1500u
 #define MODE_KEY 0x41504B31u
 #define FREQ_EU 14480000u
 #define FREQ_US 14439000u
@@ -89,6 +101,11 @@ typedef struct {
 	uint32_t csma_next, csma_start, tx_ms;
 	char     shown[8][22];
 	char     shown_right[8];
+	FCache   cache;                    /* heard while no client was subscribed (fcache.h) */
+	uint32_t sub_ms;                   /* when the client subscribed */
+	uint8_t  sub_seen;
+	uint8_t  end_sent;                 /* the END frame went to this AGE client */
+	uint16_t nfwd;                     /* cached frames handed to a client */
 } Work;
 
 static Work   *s_w;
@@ -416,6 +433,9 @@ static void link_up(Work *w, uint16_t handle, uint8_t role)
 	w->gatt.cccd = 0;
 	w->gatt.mtu = KISS_ATT_MTU;
 	kiss_parser_reset(&w->kiss);
+	w->kiss.age = 0;                       /* each client asks for AGE frames itself */
+	w->sub_seen = 0;
+	w->end_sent = 0;
 	w->up = 1;
 	gBtRaw.links = 1;
 	w->tx_ms = gAppsUptimeMs;
@@ -486,8 +506,11 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 		if (s_mode)
 			APP_ModeSay(w->last, COLOR_RX);
 	}
-	if (!w->up || !w->gatt.cccd)
+	/* Nobody subscribed, or older frames are still waiting: keep it, so the order stays as heard. */
+	if (!w->up || !w->gatt.cccd || w->cache.count) {
+		fcache_put(&w->cache, frame, len, gAppsUptimeMs);
 		return;
+	}
 	n = kiss_encode(frame, len, w->enc, sizeof w->enc);
 	if (!n || (unsigned)w->ob_n + n > sizeof w->ob) {
 		w->nmiss++;
@@ -495,6 +518,60 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 	}
 	memcpy(w->ob + w->ob_n, w->enc, n);
 	w->ob_n = (uint16_t)(w->ob_n + n);
+}
+
+/* Hand cached frames to a subscribed client, oldest first, as far as the outgoing buffer has room.
+ * A client that asked for AGE frames gets one before each cached frame (kiss.h). */
+static void pump_cache(Work *w)
+{
+	uint8_t frame[KISS_PAYLOAD_MAX];
+	uint8_t age[KISS_AGE_LEN * 2u + 3u];
+
+	if (!w->up || !w->gatt.cccd) {
+		w->sub_seen = 0;
+		return;
+	}
+	if (!w->sub_seen) {
+		w->sub_seen = 1;
+		w->sub_ms = gAppsUptimeMs;
+	}
+	if (!w->cache.count) {
+		/* An AGE client is told once per subscription that the cache is empty, so it can disconnect. */
+		if (w->kiss.age && !w->end_sent) {
+			unsigned an = kiss_encode_end(age, sizeof age);
+
+			if (an && (unsigned)w->ob_n + an <= sizeof w->ob) {
+				memcpy(w->ob + w->ob_n, age, an);
+				w->ob_n = (uint16_t)(w->ob_n + an);
+				w->end_sent = 1;
+			}
+		}
+		return;
+	}
+	if (!w->kiss.age && (uint32_t)(gAppsUptimeMs - w->sub_ms) < CACHE_HOLD_MS)
+		return;
+	while (w->cache.count) {
+		uint32_t t = 0;
+		unsigned n = fcache_peek(&w->cache, frame, sizeof frame, &t), an = 0, en;
+
+		if (!n)
+			continue;                  /* too long: fcache_peek dropped it */
+		en = kiss_encode(frame, n, w->enc, sizeof w->enc);
+		if (!en) {
+			fcache_pop(&w->cache);
+			continue;
+		}
+		if (w->kiss.age)
+			an = kiss_encode_age((uint32_t)(gAppsUptimeMs - t) / 1000u, age, sizeof age);
+		if ((unsigned)w->ob_n + an + en > sizeof w->ob)
+			break;                     /* the rest goes as notifications drain the buffer */
+		memcpy(w->ob + w->ob_n, age, an);
+		w->ob_n = (uint16_t)(w->ob_n + an);
+		memcpy(w->ob + w->ob_n, w->enc, en);
+		w->ob_n = (uint16_t)(w->ob_n + en);
+		fcache_pop(&w->cache);
+		w->nfwd++;
+	}
 }
 
 static void poll_rx(Work *w)
@@ -579,6 +656,7 @@ static void work(Work *w)
 	pump_in(w);
 	poll_rx(w);
 	try_tx(w);
+	pump_cache(w);
 	if (flush_pend(w))
 		pump_out(w);
 }
@@ -723,7 +801,9 @@ static void draw(Work *w, int force)
 	o = Put(o, " T");
 	o = PutInt(o, w->ntx);
 	o = Put(o, " Y");
-	PutInt(o, w->ndeny);
+	o = PutInt(o, w->ndeny);
+	o = Put(o, " C");
+	PutInt(o, w->cache.count);
 	line_put(lines[3], b);
 	o = Put(b, "D");
 	o = PutInt(o, w->kiss.drops);
