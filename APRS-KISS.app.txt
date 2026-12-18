@@ -11,6 +11,7 @@
  * MENU -> APPS -> APRS KISS.
  * Set MODULATION to APRS KISS, otherwise the built-in APRS app takes the modem.
  * 2 tunes 144.800 MHz. 3 tunes 144.390 MHz.
+ * UP / DOWN steps through the official APRS frequencies (1.96).
  * * switches receive tones between 1200/1800 and 1200/2400.
  * 0 clears the counters. 5 drops the link and starts advertising again.
  * Branch static-addr: 8 cycles the advertising address the system is asked for (gBtRaw.addr):
@@ -86,7 +87,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.95"
+#define APP_VERSION "1.96"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -100,6 +101,41 @@
 #define MODE_KEY 0x41504B31u
 #define FREQ_EU 14480000u
 #define FREQ_US 14439000u
+
+/* Official 2 m / 70 cm APRS frequencies (1200 baud), in frequency order, with a short region tag (1.96).
+ * Sources: Wikipedia "Automatic Packet Reporting System" frequency list, aprs.world country table (July 2026),
+ * ARISS current status (ISS APRS on 437.825 MHz). Frequencies are in 10 Hz units, as gVfo.freq. */
+typedef struct {
+	uint32_t    hz;
+	const char *tag;
+} AprsFreq_t;
+
+static const AprsFreq_t APRS_FREQS[] = {
+	{ 14439000u, "NA/SEA" },   /* North America, Colombia, Chile, Indonesia, Malaysia, Singapore, Thailand */
+	{ 14457500u, "NZ" },       /* New Zealand */
+	{ 14462000u, "KR" },       /* South Korea */
+	{ 14464000u, "CN/TW" },    /* China, Taiwan, Hong Kong (1200 baud); Japan uses it for 9600 baud */
+	{ 14466000u, "JP" },       /* Japan, 1200 baud */
+	{ 14480000u, "EU/AF" },    /* Europe, Africa, Russia, Middle East */
+	{ 14493000u, "AR/UY" },    /* Argentina, Uruguay, Paraguay, Panama */
+	{ 14517500u, "AU" },       /* Australia */
+	{ 14552500u, "TH" },       /* Thailand, also in use beside 144.390 */
+	{ 14557000u, "BR" },       /* Brazil */
+	{ 14582500u, "SAT" },      /* APRS satellites, formerly the ISS */
+	{ 43782500u, "ISS" },      /* ISS APRS, 70 cm */
+};
+#define APRS_NFREQ (sizeof APRS_FREQS / sizeof APRS_FREQS[0])
+
+/* Index of the preset the radio is on, or -1. */
+static int preset_of(uint32_t hz)
+{
+	unsigned i;
+
+	for (i = 0; i < APRS_NFREQ; i++)
+		if (APRS_FREQS[i].hz == hz)
+			return (int)i;
+	return -1;
+}
 
 enum { RK_ACL = 1, RK_UP = 2, RK_DOWN = 3 };
 
@@ -920,8 +956,9 @@ static int same_screen(const Work *w, char lines[8][22], const char *right)
 static void draw_help(Work *w)
 {
 	static const char *const rows[] = {
-		"2  SET 144.800",
-		"3  SET 144.390",
+		"UP/DN  APRS FREQUENCIES",
+		"2  SET 144.800 EU/AF",
+		"3  SET 144.390 NA/SEA",
 		"*  RX 1200/1800-2400",
 		"0  CLEAR COUNTERS",
 		"5  ADVERTISE AGAIN",
@@ -957,6 +994,14 @@ static void draw(Work *w, int force)
 	memset(lines, 0, sizeof lines);
 	o = APPS_FormatMhz(b, gVfo.freq);
 	o = Put(o, gVfo.narrow ? " N" : " W");
+	{
+		int p = preset_of(gVfo.freq);
+
+		if (p >= 0) {
+			o = Put(o, " ");
+			Put(o, APRS_FREQS[p].tag);
+		}
+	}
 	line_put(lines[0], b);
 	line_put(lines[1], w->rxmode ? "RX 1200/2400" : "RX 1200/1800");
 	o = Put(b, "TD");
@@ -1041,7 +1086,35 @@ static void tune(Work *w, uint32_t hz)
 		FSKRX_Start(w->rxmode & 1u);
 	}
 	w->warn = 0;
-	set_text(w->why, sizeof w->why, hz == FREQ_EU ? "144.800" : "144.390");
+	{
+		char b[22];
+		int p = preset_of(hz);
+		char *q = APPS_FormatMhz(b, hz);
+
+		if (p >= 0) {
+			q = Put(q, " ");
+			Put(q, APRS_FREQS[p].tag);
+		}
+		set_text(w->why, sizeof w->why, b);
+	}
+}
+
+/* UP / DOWN: the next preset above / below the current frequency, wrapping around. A frequency that is
+ * not a preset steps to the nearest preset in that direction. */
+static void step_preset(Work *w, int up)
+{
+	uint32_t f = gVfo.freq;
+	unsigned i, n = APRS_NFREQ;
+
+	if (up) {
+		for (i = 0; i < n && APRS_FREQS[i].hz <= f; i++)
+			;
+		tune(w, APRS_FREQS[i < n ? i : 0].hz);
+	} else {
+		for (i = n; i > 0 && APRS_FREQS[i - 1].hz >= f; i--)
+			;
+		tune(w, APRS_FREQS[i > 0 ? i - 1 : n - 1].hz);
+	}
 }
 
 /* FM, wide, no tones, no PTT-ID, as OpenUV's built-in APRS app sets them when it opens, then the FSK
@@ -1123,7 +1196,11 @@ static AppsResult_t key(KEY_Code_t k)
 		s_w->kiss.drops = s_w->kiss.ignored = 0;
 		s_w->warn = 0;
 		set_text(s_w->why, sizeof s_w->why, "CLEARED");
-	} else if (k == KEY_2)
+	} else if (k == KEY_UP)
+		step_preset(s_w, 1);
+	else if (k == KEY_DOWN)
+		step_preset(s_w, 0);
+	else if (k == KEY_2)
 		tune(s_w, FREQ_EU);
 	else if (k == KEY_3)
 		tune(s_w, FREQ_US);
@@ -2589,7 +2666,7 @@ unsigned aprspos_line(const uint8_t *frame, unsigned len, int own_known, int32_t
 {
   "name": "APRS KISS",
   "title": "APRS KISS (static address)",
-  "version": "1.95",
+  "version": "1.96",
   "category": "Digital",
   "description": "A KISS TNC over Bluetooth LE. Heard AX.25 frames go to the phone, and KISS frames from the phone are transmitted through the radio's own checks.",
   "system": "1.0.22",
