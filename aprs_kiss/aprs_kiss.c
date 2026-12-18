@@ -73,6 +73,11 @@
  * Help screen (1.95): A/B switches between the status screen and a help screen with the keys. A/B or EXIT
  * returns to the status screen. Only the drawing changes; receiving, KISS and Bluetooth go on. The status
  * screen says "PRESS A/B FOR HELP" on its bottom row.
+ *
+ * Standalone APRS (1.97): compass bearing on line 5; key 1 sends the last learned position frame as a
+ * manual beacon; key 4 opens the last 8 heard stations; key 6 opens the last 4 incoming messages to our
+ * callsign with 1-5 quick replies and automatic ACK while no BLE client is subscribed; key 7 cycles the
+ * auto-beacon interval (OFF, 10M, 15M, 30M), also skipped while a BLE client is subscribed.
  */
 #include "app/userapp.h"
 #include "bt/bt.h"
@@ -86,7 +91,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.96"
+#define APP_VERSION "1.97"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -105,8 +110,8 @@
  * Sources: Wikipedia "Automatic Packet Reporting System" frequency list, aprs.world country table (July 2026),
  * ARISS current status (ISS APRS on 437.825 MHz). Frequencies are in 10 Hz units, as gVfo.freq. */
 typedef struct {
-	uint32_t    hz;
-	const char *tag;
+	uint32_t hz;
+	char     tag[8];
 } AprsFreq_t;
 
 static const AprsFreq_t APRS_FREQS[] = {
@@ -137,6 +142,25 @@ static int preset_of(uint32_t hz)
 }
 
 enum { RK_ACL = 1, RK_UP = 2, RK_DOWN = 3 };
+enum { VIEW_MAIN = 0, VIEW_HELP = 1, VIEW_STA = 2, VIEW_MSG = 3 };
+#define BCN_MAX 128u
+#define STA_MAX 8u
+#define MSG_MAX 4u
+
+typedef struct {
+	char     call[10];
+	uint32_t ms;
+	int32_t  lat, lon;
+	uint8_t  has_pos;
+} Station;
+
+typedef struct {
+	char     from[10];
+	char     text[44];
+	char     msgno[6];
+	uint32_t ms;
+	uint8_t  unread;
+} InMsg;
 
 typedef struct {
 	Kiss     kiss;
@@ -179,8 +203,22 @@ typedef struct {
 	uint8_t  units;                    /* distance units: 0 km, 1 mi, 2 NM (1.94) */
 	uint8_t  last_frame[KISS_PAYLOAD_MAX]; /* last heard frame shown on line 5, to draw it again in other units */
 	uint8_t  last_len;                 /* its length, 0 none or not shown as station and distance */
-	uint8_t  help;                     /* 1 while the help screen is shown (A/B, 1.95) */
-	uint8_t  help_drawn;               /* what is on the screen: 0 the status screen, 1 the help screen */
+	uint8_t  view;                     /* active view: main, help, stations, messages (1.97) */
+	uint8_t  view_drawn;               /* which view is currently on screen */
+	uint8_t  view_dirty;               /* redraw active sub-view */
+	uint32_t view_ms;                  /* last time a sub-view was drawn */
+	char     own_call[10];             /* learned from transmitted AX.25 frames (1.97) */
+	uint8_t  bcn_frame[BCN_MAX];       /* last transmitted position frame, without FCS */
+	uint8_t  bcn_len;                  /* length of bcn_frame, 0 none yet */
+	uint8_t  bcn_mode;                 /* auto-beacon: 0 OFF, 1 10M, 2 15M, 3 30M */
+	uint32_t bcn_ms;                   /* last auto-beacon timestamp */
+	uint32_t ack_ms;                   /* last auto-ACK timestamp */
+	Station  sta[STA_MAX];             /* last 8 unique heard stations */
+	uint8_t  nsta;
+	InMsg    msgs[MSG_MAX];            /* last 4 incoming messages to own callsign */
+	uint8_t  nmsg;
+	uint8_t  msg_sel;                  /* selected message in VIEW_MSG */
+	char     msg_stat[22];             /* last quick-reply status shown in VIEW_MSG */
 } Work;
 
 static Work   *s_w;
@@ -224,6 +262,21 @@ static Work *alloc_work(void)
 	return w;
 }
 
+static __attribute__((noinline)) char *ps(char *o, const char *s)
+{
+	return Put(o, s);
+}
+
+static __attribute__((noinline)) char *pi(char *o, int v)
+{
+	return PutInt(o, v);
+}
+
+static __attribute__((noinline)) void clr(const char *l, const char *r)
+{
+	Clear(l, r);
+}
+
 static void set_text(char *dst, unsigned cap, const char *src)
 {
 	unsigned i = 0;
@@ -237,6 +290,31 @@ static void set_text(char *dst, unsigned cap, const char *src)
 	while (i < cap)
 		dst[i++] = 0;
 }
+
+static __attribute__((noinline)) void say(Work *w, const char *s, uint8_t warn)
+{
+	w->warn = warn;
+	set_text(w->why, sizeof w->why, s);
+}
+
+static __attribute__((noinline)) char *kv(char *o, char k, int v)
+{
+	*o++ = ' ';
+	*o++ = k;
+	return pi(o, v);
+}
+
+static __attribute__((noinline)) void upstr(char *s)
+{
+	while (*s) {
+		if (*s >= 'a' && *s <= 'z')
+			*s = (char)(*s - 32);
+		s++;
+	}
+}
+
+static const char ADDR_TAG[3][8] = { "PRIVATE", "STATIC", "PUBLIC" };
+static const char UNIT_TAG[3][3] = { "KM", "MI", "NM" };
 
 static void ring_put(Work *w, uint8_t kind, const uint8_t *p, unsigned n)
 {
@@ -565,10 +643,104 @@ static void pump_out(Work *w)
 	}
 }
 
+static int tx_frame(Work *w, const uint8_t *frame, unsigned n, const char *ok_msg);
+
+static __attribute__((noinline)) int tx_ui(Work *w, const uint8_t *info, unsigned ilen, const char *ok_msg)
+{
+	uint8_t txf[128];
+	unsigned tlen = ilen ? AX25_BuildUi(txf, sizeof txf, "APZUV5", w->own_call, "WIDE1-1,WIDE2-1", info, ilen) : 0u;
+
+	return tlen ? tx_frame(w, txf, tlen, ok_msg) : 0;
+}
+
+static __attribute__((noinline)) void record_station(Work *w, const uint8_t *frame, unsigned len)
+{
+	char call[10];
+	int32_t lat = 0, lon = 0;
+	int has_pos;
+	unsigned idx;
+	Station s;
+
+	if (!aprspos_source(frame, len, call))
+		return;
+	has_pos = aprspos_position(frame, len, &lat, &lon);
+	for (idx = 0; idx < w->nsta; idx++) {
+		unsigned k = 0;
+		while (w->sta[idx].call[k] == call[k] && call[k])
+			k++;
+		if (w->sta[idx].call[k] == call[k])
+			break;
+	}
+	if (idx == w->nsta) {
+		if (w->nsta < STA_MAX)
+			w->nsta++;
+		idx = w->nsta - 1u;
+		memset(&s, 0, sizeof s);
+	} else {
+		s = w->sta[idx];
+	}
+	while (idx > 0u) {
+		w->sta[idx] = w->sta[idx - 1u];
+		idx--;
+	}
+	set_text(s.call, sizeof s.call, call);
+	s.ms = gAppsUptimeMs;
+	if (has_pos) {
+		s.lat = lat;
+		s.lon = lon;
+		s.has_pos = 1;
+	}
+	w->sta[0] = s;
+	if (w->view == VIEW_STA)
+		w->view_dirty = 1;
+}
+
+static __attribute__((noinline)) void handle_msg(Work *w, const uint8_t *frame, unsigned len)
+{
+	char from[10], to[10], text[44], msgno[6];
+	unsigned i;
+
+	if (!w->own_call[0])
+		return;
+	if (aprspos_msg_parse(frame, len, from, to, text, sizeof text, msgno, sizeof msgno) != 1)
+		return;
+	if (!aprspos_call_match(to, w->own_call))
+		return;
+	upstr(text);
+	if (w->nmsg < MSG_MAX)
+		w->nmsg++;
+	for (i = w->nmsg - 1u; i > 0u; i--)
+		w->msgs[i] = w->msgs[i - 1u];
+	memset(&w->msgs[0], 0, sizeof w->msgs[0]);
+	set_text(w->msgs[0].from, sizeof w->msgs[0].from, from);
+	set_text(w->msgs[0].text, sizeof w->msgs[0].text, text);
+	set_text(w->msgs[0].msgno, sizeof w->msgs[0].msgno, msgno);
+	w->msgs[0].ms = gAppsUptimeMs;
+	w->msgs[0].unread = 1;
+	{
+		char b[22];
+
+		ps(ps(b, "MSG FROM "), from);
+		say(w, b, 0);
+	}
+	if (w->view == VIEW_MSG)
+		w->view_dirty = 1;
+	/* Auto-ACK only when no BLE client is subscribed, so we do not collide with the watch. */
+	if (msgno[0] && !(w->up && w->gatt.cccd) && (uint32_t)(gAppsUptimeMs - w->ack_ms) >= 3000u) {
+		uint8_t info[24];
+		unsigned ilen = aprspos_build_ack_info(from, msgno, info, sizeof info);
+
+		if (ilen) {
+			w->ack_ms = gAppsUptimeMs;
+			tx_ui(w, info, ilen, 0);
+		}
+	}
+}
+
 static void heard(Work *w, const uint8_t *frame, unsigned len)
 {
 	char text[80];
-	unsigned n, i;
+	unsigned n;
 
 	w->nrx++;
 	/* The carrier is normally still there right after the frame: its level is the frame's signal strength. */
@@ -577,6 +749,8 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 		w->rssi_last = 1;
 	w->rssi_ms = gAppsUptimeMs;
 	/* Line 5: source callsign and distance. A frame without a valid source keeps the old TNC2 text. */
+	record_station(w, frame, len);
+	handle_msg(w, frame, len);
 	w->last_len = 0;
 	if (aprspos_line(frame, len, w->own_known, w->own_lat, w->own_lon, w->units, text)) {
 		if (len <= sizeof w->last_frame) {
@@ -584,20 +758,11 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 			w->last_len = (uint8_t)len;
 		}
 		set_text(w->last, sizeof w->last, text);
-		if (s_mode)
-			APP_ModeSay(w->last, COLOR_RX);
-	} else if (AX25_ToText(frame, len, text, sizeof text)) {
-		for (i = 0; text[i]; i++)
-			if (text[i] >= 'a' && text[i] <= 'z')
-				text[i] = (char)(text[i] - 32);
-		set_text(w->last, sizeof w->last, text);
-		if (s_mode)
-			APP_ModeSay(w->last, COLOR_RX);
 	} else {
 		set_text(w->last, sizeof w->last, "AX.25 FRAME");
-		if (s_mode)
-			APP_ModeSay(w->last, COLOR_RX);
 	}
+	if (s_mode)
+		APP_ModeSay(w->last, COLOR_RX);
 	/* Nobody subscribed, or older frames are still waiting: keep it, so the order stays as heard. */
 	if (!w->up || !w->gatt.cccd || w->cache.count) {
 		fcache_put(&w->cache, frame, len, gAppsUptimeMs);
@@ -705,52 +870,43 @@ static void poll_rx(Work *w)
 	}
 }
 
-/* Own position: a position report sent by the client through KISS. */
+/* Own callsign and position frame: learned from a report sent by the client through KISS. */
 static void learn_own(Work *w, const uint8_t *frame, unsigned len)
 {
+	char call[10];
 	int32_t lat, lon;
 
-	if (!len || !aprspos_position(frame, len, &lat, &lon))
+	if (!len)
 		return;
-	if (w->own_known && lat == w->own_lat && lon == w->own_lon)
+	if (aprspos_source(frame, len, call))
+		set_text(w->own_call, sizeof w->own_call, call);
+	if (!aprspos_position(frame, len, &lat, &lon))
 		return;
 	w->own_lat = lat;
 	w->own_lon = lon;
 	w->own_known = 1;
+	if (len <= BCN_MAX) {
+		memcpy(w->bcn_frame, frame, len);
+		w->bcn_len = (uint8_t)len;
+	}
 	w->own_dirty = 1;
 }
 
-static void try_tx(Work *w)
+/* Transmit one AX.25 frame (FCS already appended) through the radio's own TX checks. */
+static int tx_frame(Work *w, const uint8_t *frame, unsigned n, const char *ok_msg)
 {
-	uint8_t frame[KISS_AIR_MAX];
-	unsigned n, pre;
 	const char *why;
+	unsigned pre;
 	uint16_t tone;
 	uint8_t pid;
 	int ok;
 
-	if (!kiss_pending(&w->kiss)) {
-		w->csma_start = 0;
-		return;
-	}
-	if (!w->csma_start) {
-		w->csma_start = gAppsUptimeMs ? gAppsUptimeMs : 1u;
-		w->csma_next = w->csma_start;
-	}
 	APP_OwnSide();
-	if (!kiss_csma(&w->kiss, RADIO_Carrier() ? 1 : 0, gAppsUptimeMs, w->csma_start, &w->csma_next, Random(256)))
-		return;
-	n = kiss_take(&w->kiss, frame, sizeof frame);
-	w->csma_start = 0;
-	if (!n)
-		return;
-	learn_own(w, frame, n >= 2u ? n - 2u : 0u);   /* the watch's own position report, FCS left off */
 	why = RADIO_TxRefusal();
 	if (why) {
 		w->ndeny++;
-		w->warn = 1;
-		set_text(w->why, sizeof w->why, why);
-		return;
+		say(w, why, 1);
+		return 0;
 	}
 	pre = kiss_preamble_flags(w->kiss.txdelay_ms);
 	tone = gVfo.tx_tone;
@@ -773,13 +929,67 @@ static void try_tx(Work *w)
 	if (ok) {
 		w->ntx++;
 		w->warn = 0;
-		set_text(w->why, sizeof w->why, "SENT");
+		if (ok_msg)
+			set_text(w->why, sizeof w->why, ok_msg);
 	} else {
 		w->ndeny++;
-		w->warn = 1;
 		why = RADIO_TxRefusal();
-		set_text(w->why, sizeof w->why, why ? why : "TX REFUSED");
+		say(w, why ? why : "TX REFUSED", 1);
 	}
+	return ok;
+}
+
+static void send_beacon(Work *w, const char *ok_msg)
+{
+	uint8_t frame[BCN_MAX + 2u];
+	uint16_t fcs;
+
+	if (!w->bcn_len) {
+		say(w, "NO POS YET", 1);
+		return;
+	}
+	memcpy(frame, w->bcn_frame, w->bcn_len);
+	fcs = kiss_fcs(frame, w->bcn_len);
+	frame[w->bcn_len] = (uint8_t)fcs;
+	frame[w->bcn_len + 1u] = (uint8_t)(fcs >> 8);
+	tx_frame(w, frame, (unsigned)w->bcn_len + 2u, ok_msg);
+}
+
+static const uint8_t BCN_MIN[4] = { 0u, 10u, 15u, 30u };
+
+/* Auto-beacon while enabled and no BLE client is subscribed (avoids colliding with the watch). */
+static void try_beacon(Work *w)
+{
+	if (!w->bcn_mode || !w->bcn_len || (w->up && w->gatt.cccd))
+		return;
+	if ((uint32_t)(gAppsUptimeMs - w->bcn_ms) < (uint32_t)BCN_MIN[w->bcn_mode & 3u] * 60000u)
+		return;
+	w->bcn_ms = gAppsUptimeMs;
+	send_beacon(w, "AUTO BEACON");
+}
+
+static void try_tx(Work *w)
+{
+	uint8_t frame[KISS_AIR_MAX];
+	unsigned n;
+
+	if (!kiss_pending(&w->kiss)) {
+		w->csma_start = 0;
+		return;
+	}
+	if (!w->csma_start) {
+		w->csma_start = gAppsUptimeMs ? gAppsUptimeMs : 1u;
+		w->csma_next = w->csma_start;
+	}
+	APP_OwnSide();
+	if (!kiss_csma(&w->kiss, RADIO_Carrier() ? 1 : 0, gAppsUptimeMs, w->csma_start, &w->csma_next, Random(256)))
+		return;
+	n = kiss_take(&w->kiss, frame, sizeof frame);
+	w->csma_start = 0;
+	if (!n)
+		return;
+	learn_own(w, frame, n >= 2u ? n - 2u : 0u);   /* the watch's own position report, FCS left off */
+	tx_frame(w, frame, n, "SENT");
 }
 
 static void work(Work *w)
@@ -787,6 +997,7 @@ static void work(Work *w)
 	pump_in(w);
 	poll_rx(w);
 	try_tx(w);
+	try_beacon(w);
 	pump_cache(w);
 	pump_tel(w);
 	if (flush_pend(w))
@@ -827,15 +1038,12 @@ static int arm(Work *w)
 	gBtRaw.links = w->up ? 1u : 0u;
 	if (!(BT_Caps() & BT_CAP_LE_DATA)) {
 		w->bt_ok = 0;
-		w->warn = 1;
-		set_text(w->why, sizeof w->why, "NO BLE");
+		say(w, "NO BLE", 1);
 		return 0;
 	}
 	w->bt_ok = BT_Raw(true) ? 1u : 0u;
-	if (!w->bt_ok) {
-		w->warn = 1;
-		set_text(w->why, sizeof w->why, "BT FAILED");
-	}
+	if (!w->bt_ok)
+		say(w, "BT FAILED", 1);
 	return w->bt_ok;
 }
 
@@ -858,36 +1066,35 @@ static const StorageFeature_t *store(void)
 	return s;
 }
 
-/* Stored record under MODE_KEY, one record per app:
- *   1 byte   RX mode (as before 1.93)
- *   10 bytes RX mode, own_known, own latitude and longitude (1.93, little endian)
- *   11 bytes the same plus distance units, 0 km, 1 mi, 2 NM (1.94)
- * A shorter record leaves the units metric. */
+/* Stored record under MODE_KEY, one record per app (APPDATA_MAX = 256):
+ *   1 byte      RX mode (as before 1.93)
+ *   10 bytes    RX mode, own_known, own lat/lon (1.93, little endian)
+ *   11 bytes    the same plus distance units, 0 km, 1 mi, 2 NM (1.94)
+ *   13+len      the same plus bcn_mode, bcn_len and saved position frame without FCS (1.97)
+ * Shorter records from older versions load cleanly with defaults for newer fields. */
 static void put32(uint8_t *p, int32_t v)
 {
-	uint32_t u = (uint32_t)v;
-
-	p[0] = (uint8_t)u;
-	p[1] = (uint8_t)(u >> 8);
-	p[2] = (uint8_t)(u >> 16);
-	p[3] = (uint8_t)(u >> 24);
+	memcpy(p, &v, 4);
 }
 
 static int32_t get32(const uint8_t *p)
 {
-	return (int32_t)((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
+	int32_t v;
+
+	memcpy(&v, p, 4);
+	return v;
 }
 
 static void load_mode(Work *w)
 {
 	const StorageFeature_t *s = store();
-	uint8_t m[11];
+	uint8_t m[13u + BCN_MAX];
 	uint32_t n;
 
 	if (!s)
 		return;
 	n = s->load(MODE_KEY, m, sizeof m);
-	if ((n == 1u || n == 10u || n == sizeof m) && m[0] < 2u)
+	if ((n == 1u || n >= 10u) && m[0] < 2u)
 		w->rxmode = m[0];
 	if (n >= 10u && m[1] == 1u) {
 		w->own_lat = get32(m + 2);
@@ -895,15 +1102,27 @@ static void load_mode(Work *w)
 		if (w->own_lat >= -90 * 6000 && w->own_lat <= 90 * 6000 && w->own_lon >= -180 * 6000 && w->own_lon <= 180 * 6000)
 			w->own_known = 1;
 	}
-	if (n == sizeof m && m[10] < 3u)
+	if (n >= 11u && m[10] < 3u)
 		w->units = m[10];
+	if (n >= 13u) {
+		if (m[11] < 4u)
+			w->bcn_mode = m[11];
+		if (m[12] <= BCN_MAX && n >= 13u + (uint32_t)m[12]) {
+			w->bcn_len = m[12];
+			if (w->bcn_len) {
+				memcpy(w->bcn_frame, m + 13, w->bcn_len);
+				aprspos_source(w->bcn_frame, w->bcn_len, w->own_call);
+			}
+		}
+	}
 }
 
 /* Returns 1 when saved. A save can be refused by the 5 s gap between saves; then it is tried later. */
 static int save_mode(Work *w)
 {
 	const StorageFeature_t *s = store();
-	uint8_t m[11];
+	uint8_t m[13u + BCN_MAX];
+	uint32_t len = 13u + (uint32_t)w->bcn_len;
 
 	if (!s)
 		return 1;
@@ -912,7 +1131,11 @@ static int save_mode(Work *w)
 	put32(m + 2, w->own_lat);
 	put32(m + 6, w->own_lon);
 	m[10] = w->units;
-	return s->save(MODE_KEY, m, sizeof m) == sizeof m;
+	m[11] = w->bcn_mode;
+	m[12] = w->bcn_len;
+	if (w->bcn_len)
+		memcpy(m + 13, w->bcn_frame, w->bcn_len);
+	return s->save(MODE_KEY, m, len) == len;
 }
 
 /* Save a changed own position, RX mode or units once the storage allows it. Only in the foreground:
@@ -935,43 +1158,152 @@ static void line_put(char dst[22], const char *src)
 		dst[i++] = 0;
 }
 
-static int same_screen(const Work *w, char lines[8][22], const char *right)
+static int same_bytes(const void *a, const void *b, unsigned n)
 {
-	char tag[8];
-	int r, c;
+	const uint8_t *x = a, *y = b;
 
-	set_text(tag, sizeof tag, right);
-	for (c = 0; c < 8; c++)
-		if (w->shown_right[c] != tag[c])
+	while (n--)
+		if (*x++ != *y++)
 			return 0;
-	for (r = 0; r < 8; r++)
-		for (c = 0; c < 22; c++)
-			if (w->shown[r][c] != lines[r][c])
-				return 0;
 	return 1;
 }
 
-/* The help screen (1.95): the keys the app uses, one per row, and how to go back. */
-static void draw_help(Work *w)
+static int same_screen(const Work *w, char lines[8][22], const char *right)
 {
-	static const char *const rows[] = {
-		"UP/DN  APRS FREQUENCIES",
-		"2  SET 144.800 EU/AF",
-		"3  SET 144.390 NA/SEA",
-		"*  RX 1200/1800-2400",
-		"0  CLEAR COUNTERS",
-		"5  ADVERTISE AGAIN",
-		"8  BT ADDRESS TYPE",
-		"9  UNITS KM/MI/NM",
-		"EXIT  LEAVE, APP ON",
-	};
+	char tag[8];
+
+	set_text(tag, sizeof tag, right);
+	return same_bytes(w->shown_right, tag, sizeof tag) &&
+	       same_bytes(w->shown, lines, sizeof w->shown);
+}
+
+static __attribute__((noinline)) char *put_age(char *o, uint32_t ms)
+{
+	uint32_t s = (uint32_t)(gAppsUptimeMs - ms) / 1000u;
+	char u = 'S';
+
+	if (s >= 3600u) {
+		s /= 3600u;
+		u = 'H';
+	} else if (s >= 60u) {
+		s /= 60u;
+		u = 'M';
+	}
+	o = pi(o, (int)s);
+	*o++ = u;
+	*o = 0;
+	return o;
+}
+
+static unsigned unread_count(const Work *w)
+{
+	unsigned i, c = 0;
+
+	for (i = 0; i < w->nmsg; i++)
+		if (w->msgs[i].unread)
+			c++;
+	return c;
+}
+
+static __attribute__((noinline)) void pr(int r, const char *t, uint16_t c)
+{
+	Print(r, t, c);
+}
+
+static const char BCN_TAG[4][4] = { "OFF", "10M", "15M", "30M" };
+
+/* The help screen (1.97): all active keys, fitting rows 0-8, back hint on row 9. */
+static __attribute__((noinline)) void draw_help(Work *w)
+{
+	static const char rows[] =
+		"UP/DN APRS FREQ\0"
+		"1 BCN  2 EU  3 NA\0"
+		"4 STATIONS  5 ADV\0"
+		"6 MSGS+REPLY\0"
+		"7 AUTO BEACON\0"
+		"8 BT ADDR  9 UNITS\0"
+		"* RX 1200/1800-2400\0"
+		"0 CLEAR COUNTERS\0"
+		"EXIT LEAVE, APP ON\0";
+	const char *p = rows;
 	unsigned r;
 
-	Clear("APRS KISS HELP", link_name(w));
-	for (r = 0; r < sizeof rows / sizeof rows[0]; r++)
-		Print((int)r, rows[r], COLOR_TEXT);
-	Print(9, "A/B OR EXIT: BACK", COLOR_DIM);
-	w->help_drawn = 1;
+	clr("APRS KISS HELP", link_name(w));
+	for (r = 0; r < 9u; r++) {
+		pr((int)r, p, COLOR_TEXT);
+		while (*p++)
+			;
+	}
+	pr(9, "EXIT OR A/B: BACK", COLOR_DIM);
+}
+
+static __attribute__((noinline)) void draw_stations(Work *w)
+{
+	unsigned r;
+
+	clr("STATIONS", link_name(w));
+	if (!w->nsta) {
+		pr(3, "NO STATIONS YET", COLOR_DIM);
+	} else {
+		for (r = 0; r < w->nsta; r++) {
+			const Station *st = &w->sta[r];
+			char b[40], line[22];
+			char *o = ps(b, st->call);
+
+			if (w->own_known && st->has_pos) {
+				*o++ = ' ';
+				o += aprspos_dist_bearing(w->own_lat, w->own_lon, st->lat, st->lon, w->units, o);
+			}
+			*o++ = ' ';
+			put_age(o, st->ms);
+			line_put(line, b);
+			pr((int)r, line, r == 0u ? COLOR_RX : COLOR_TEXT);
+		}
+	}
+	pr(9, "EXIT OR A/B: BACK", COLOR_DIM);
+}
+
+static __attribute__((noinline)) void draw_messages(Work *w)
+{
+	clr("MESSAGES", link_name(w));
+	if (!w->nmsg) {
+		pr(3, "NO MESSAGES YET", COLOR_DIM);
+	} else {
+		InMsg *m;
+		char b[40], line[22];
+		char *o;
+		unsigned r;
+
+		if (w->msg_sel >= w->nmsg)
+			w->msg_sel = 0;
+		m = &w->msgs[w->msg_sel];
+		m->unread = 0;
+		o = pi(b, (int)w->msg_sel + 1);
+		*o++ = '/';
+		o = pi(o, (int)w->nmsg);
+		*o++ = ' ';
+		o = ps(o, m->from);
+		*o++ = ' ';
+		put_age(o, m->ms);
+		line_put(line, b);
+		pr(0, line, COLOR_RX);
+		/* Message text wrapped across rows 1 and 2 (up to 42 characters). */
+		line_put(line, m->text);
+		pr(1, line, COLOR_TEXT);
+		for (r = 0; r < 21u && m->text[r]; r++)
+			;
+		if (r == 21u && m->text[21]) {
+			line_put(line, m->text + 21u);
+			pr(2, line, COLOR_TEXT);
+		}
+		pr(4, "1:OK  2:QSL  3:73", COLOR_TEXT);
+		pr(5, "4:ON MY WAY  5:WAIT", COLOR_TEXT);
+		if (w->msg_stat[0])
+			pr(7, w->msg_stat, w->warn ? COLOR_WARN : COLOR_RX);
+		if (w->nmsg > 1u)
+			pr(8, "UP/DN: SELECT MSG", COLOR_DIM);
+	}
+	pr(9, "EXIT OR A/B: BACK", COLOR_DIM);
 }
 
 static void draw(Work *w, int force)
@@ -981,74 +1313,91 @@ static void draw(Work *w, int force)
 	const char *right = link_name(w);
 	int r;
 
-	if (w->help) {
-		if (force || !w->help_drawn)
-			draw_help(w);
+	if (w->view != VIEW_MAIN) {
+		int aged = (w->view == VIEW_STA || w->view == VIEW_MSG) &&
+			   (uint32_t)(gAppsUptimeMs - w->view_ms) >= 5000u;
+
+		if (force || w->view_drawn != w->view || w->view_dirty || aged) {
+			if (w->view == VIEW_HELP)
+				draw_help(w);
+			else if (w->view == VIEW_STA)
+				draw_stations(w);
+			else
+				draw_messages(w);
+			w->view_drawn = w->view;
+			w->view_dirty = 0;
+			w->view_ms = gAppsUptimeMs;
+		}
 		return;
 	}
-	if (w->help_drawn) {               /* back from the help screen: draw the status screen anew */
-		w->help_drawn = 0;
+	if (w->view_drawn != VIEW_MAIN) {  /* back from a sub-view: draw the status screen anew */
+		w->view_drawn = VIEW_MAIN;
 		force = 1;
 	}
 	memset(lines, 0, sizeof lines);
 	o = APPS_FormatMhz(b, gVfo.freq);
-	o = Put(o, gVfo.narrow ? " N" : " W");
+	o = ps(o, gVfo.narrow ? " N" : " W");
 	{
 		int p = preset_of(gVfo.freq);
 
 		if (p >= 0) {
-			o = Put(o, " ");
-			Put(o, APRS_FREQS[p].tag);
+			*o++ = ' ';
+			ps(o, APRS_FREQS[p].tag);
 		}
 	}
 	line_put(lines[0], b);
-	line_put(lines[1], w->rxmode ? "RX 1200/2400" : "RX 1200/1800");
-	o = Put(b, "TD");
-	o = PutInt(o, w->kiss.txdelay_ms);
-	o = Put(o, " P");
-	o = PutInt(o, w->kiss.persist);
-	o = Put(o, " SL");
-	o = PutInt(o, w->kiss.slot_ms);
+	o = ps(ps(b, "RX "), w->rxmode ? "1200/2400" : "1200/1800");
+	if (w->bcn_mode)
+		ps(ps(o, " BCN "), BCN_TAG[w->bcn_mode & 3u]);
+	line_put(lines[1], b);
+	o = ps(b, "TD");
+	o = pi(o, w->kiss.txdelay_ms);
+	o = kv(o, 'P', w->kiss.persist);
+	o = ps(o, " SL");
+	o = pi(o, w->kiss.slot_ms);
 	if (w->kiss.fullduplex)
-		o = Put(o, " FD");
+		o = ps(o, " FD");
 	if (w->kiss.txtail_ms) {
-		o = Put(o, " TL");
-		PutInt(o, w->kiss.txtail_ms);
+		o = ps(o, " TL");
+		pi(o, w->kiss.txtail_ms);
 	}
 	line_put(lines[2], b);
-	o = Put(b, "R");
-	o = PutInt(o, w->nrx);
-	o = Put(o, " T");
-	o = PutInt(o, w->ntx);
-	o = Put(o, " Y");
-	o = PutInt(o, w->ndeny);
-	o = Put(o, " C");
-	PutInt(o, w->cache.count);
+	b[0] = 'R';
+	o = pi(b + 1, w->nrx);
+	o = kv(o, 'T', w->ntx);
+	o = kv(o, 'Y', w->ndeny);
+	kv(o, 'C', w->cache.count);
 	line_put(lines[3], b);
-	o = Put(b, "D");
-	o = PutInt(o, w->kiss.drops);
-	o = Put(o, " M");
-	o = PutInt(o, w->nmiss);
-	o = Put(o, " I");
-	o = PutInt(o, w->kiss.ignored);
+	b[0] = 'D';
+	o = pi(b + 1, w->kiss.drops);
+	o = kv(o, 'M', w->nmiss);
+	o = kv(o, 'I', w->kiss.ignored);
 	{
 		/* Modem diagnostics (1.93): syncs found, good frames, frames with a bad FCS. */
 		const FskRxStat_t *st = FSKRX_Stat();
 
-		o = Put(o, " S");
-		o = PutInt(o, st ? st->syncs : 0);
-		o = Put(o, " G");
-		o = PutInt(o, st ? st->frames : 0);
-		o = Put(o, " B");
-		PutInt(o, st ? st->bad : 0);
+		o = kv(o, 'S', st ? st->syncs : 0);
+		o = kv(o, 'G', st ? st->frames : 0);
+		kv(o, 'B', st ? st->bad : 0);
 	}
 	line_put(lines[4], b);
 	line_put(lines[5], w->last[0] ? w->last : "NO STATION YET");
-	line_put(lines[6], w->why[0] ? w->why : "READY");
-	line_put(lines[7], w->addrmode == 2u ? "8 ADDR PUBLIC" : w->addrmode == 1u ? "8 ADDR STATIC" : "8 ADDR PRIVATE");
+	{
+		unsigned u = unread_count(w);
+
+		if (u && (!w->why[0] || (w->why[0] == 'R' && w->why[1] == 'E' && w->why[2] == 'A'))) {
+			o = ps(b, "MSG ");
+			o = pi(o, (int)u);
+			ps(o, " (6 TO READ)");
+			line_put(lines[6], b);
+		} else {
+			line_put(lines[6], w->why[0] ? w->why : "READY");
+		}
+	}
+	ps(ps(b, "8 ADDR "), ADDR_TAG[w->addrmode % 3u]); line_put(lines[7], b);
 	if (!force && same_screen(w, lines, right))
 		return;
-	Clear("APRS KISS", right);
+	clr("APRS KISS", right);
 	for (r = 0; r < 8; r++) {
 		uint16_t color = COLOR_TEXT;
 
@@ -1058,32 +1407,37 @@ static void draw(Work *w, int force)
 			color = COLOR_WARN;
 		else if (r == 7)
 			color = COLOR_DIM;
-		Print(r, lines[r], color);
+		pr(r, lines[r], color);
 	}
-	Print(9, "PRESS A/B FOR HELP", COLOR_DIM);
+	pr(9, "PRESS A/B FOR HELP", COLOR_DIM);
 	memcpy(w->shown, lines, sizeof w->shown);
 	set_text(w->shown_right, sizeof w->shown_right, right);
+}
+
+static __attribute__((noinline)) void rx_setup(Work *w)
+{
+	gVfo.mod = MOD_FM;
+	gVfo.narrow = false;
+	gVfo.rx_tone = 0;
+	gVfo.tx_tone = 0;
+	gVfo.ptt_id = 0;
+	RADIO_Apply();
+	if (w->modem)
+		FSKRX_Stop();
+	FSKRX_Start(w->rxmode & 1u);
+	w->modem = 1;
 }
 
 static void tune(Work *w, uint32_t hz)
 {
 	if (!APP_TuneFreq(hz)) {
-		w->warn = 1;
-		set_text(w->why, sizeof w->why, "OUT OF RANGE");
+		say(w, "OUT OF RANGE", 1);
 		return;
 	}
-	gVfo.mod = MOD_FM;
-	gVfo.narrow = false;
-	gVfo.rx_tone = 0;
-	gVfo.tx_tone = 0;
 	gVfo.rx_only = false;
 	gVfo.wfm = false;
 	gVfo.tx_freq = 0;
-	RADIO_Apply();
-	if (w->modem) {
-		FSKRX_Stop();
-		FSKRX_Start(w->rxmode & 1u);
-	}
+	rx_setup(w);
 	w->warn = 0;
 	{
 		char b[22];
@@ -1091,8 +1445,8 @@ static void tune(Work *w, uint32_t hz)
 		char *q = APPS_FormatMhz(b, hz);
 
 		if (p >= 0) {
-			q = Put(q, " ");
-			Put(q, APRS_FREQS[p].tag);
+			*q++ = ' ';
+			ps(q, APRS_FREQS[p].tag);
 		}
 		set_text(w->why, sizeof w->why, b);
 	}
@@ -1119,19 +1473,7 @@ static void step_preset(Work *w, int up)
 /* FM, wide, no tones, no PTT-ID, as OpenUV's built-in APRS app sets them when it opens, then the FSK
  * receiver is started again. Starting it programs the modem anew and empties its RX FIFO, so a narrow
  * channel, a CTCSS/DCS tone or a half-read packet cannot keep it from receiving. */
-static void rx_setup(Work *w)
-{
-	gVfo.mod = MOD_FM;
-	gVfo.narrow = false;
-	gVfo.rx_tone = 0;
-	gVfo.tx_tone = 0;
-	gVfo.ptt_id = 0;
-	RADIO_Apply();
-	if (w->modem)
-		FSKRX_Stop();
-	FSKRX_Start(w->rxmode & 1u);
-	w->modem = 1;
-}
+
 
 static void behind(bool run)
 {
@@ -1160,6 +1502,7 @@ static void enter(void)
 		w->addrmode = 2;
 		set_text(w->why, sizeof w->why, "READY");
 		load_mode(w);
+		w->bcn_ms = gAppsUptimeMs;
 		s_w = w;
 		arm(w);
 	}
@@ -1167,82 +1510,155 @@ static void enter(void)
 		rx_setup(s_w);
 }
 
+static __attribute__((noinline)) void send_quick_reply(Work *w, unsigned idx)
+{
+	static const char QREPLY[5][10] = { "OK", "QSL", "73", "ON MY WAY", "WAIT" };
+	uint8_t info[32];
+	unsigned ilen;
+	char okm[22];
+
+	if (!w->nmsg || idx >= 5u)
+		return;
+	if (!w->own_call[0]) {
+		w->warn = 1;
+		set_text(w->msg_stat, sizeof w->msg_stat, "NO CALLSIGN YET");
+		w->view_dirty = 1;
+		return;
+	}
+	ilen = aprspos_build_msg_info(w->msgs[w->msg_sel].from, QREPLY[idx], info, sizeof info);
+	if (!ilen)
+		return;
+	ps(ps(okm, "SENT "), QREPLY[idx]);
+	tx_ui(w, info, ilen, okm);
+	set_text(w->msg_stat, sizeof w->msg_stat, w->why);
+	w->view_dirty = 1;
+}
+
+static __attribute__((noinline)) void drop_link(Work *w)
+{
+	if (w->up) {
+		uint16_t h = w->handle;
+
+		w->up = 0;
+		w->gatt.cccd = 0;
+		gBtRaw.links = 0;
+		ll_hci_disconnect(h, 0x13);
+	}
+}
+
 static AppsResult_t key(KEY_Code_t k)
 {
-	if (s_w && s_w->help && !KEY_IS_LONG(k) && (k == KEY_EXIT || k == KEY_AB)) {
-		s_w->help = 0;                     /* EXIT closes the help screen, not the app */
+	if (s_w && s_w->view != VIEW_MAIN && !KEY_IS_LONG(k)) {
+		if (k == KEY_EXIT || k == KEY_AB ||
+		    (s_w->view == VIEW_STA && k == KEY_4) ||
+		    (s_w->view == VIEW_MSG && k == KEY_6)) {
+			s_w->view = VIEW_MAIN;     /* EXIT closes the sub-view, not the app */
+			return APPS_STAY;
+		}
+		if (s_w->view == VIEW_MSG && s_w->nmsg) {
+			if (k == KEY_UP || k == KEY_DOWN) {
+				s_w->msg_sel = (uint8_t)((s_w->msg_sel + (k == KEY_UP ? s_w->nmsg - 1u : 1u)) % s_w->nmsg);
+				s_w->msg_stat[0] = 0;
+				s_w->view_dirty = 1;
+			} else {
+				static const uint8_t QKEY[5] = { KEY_1, KEY_2, KEY_3, KEY_4, KEY_5 };
+				unsigned qi;
+
+				for (qi = 0; qi < 5u; qi++)
+					if (k == QKEY[qi])
+						send_quick_reply(s_w, qi);
+			}
+		}
 		return APPS_STAY;
 	}
 	if (k == KEY_EXIT)
 		return APPS_EXIT;
 	if (!s_w || KEY_IS_LONG(k))
 		return APPS_STAY;
-	if (k == KEY_AB) {
-		s_w->help = 1;
-		return APPS_STAY;
-	}
-	if (k == KEY_STAR) {
-		s_w->rxmode ^= 1u;
-		s_w->own_dirty = 1;                /* saved with the own position, retried if the 5 s gap refuses it */
-		if (s_w->modem) {
-			FSKRX_Stop();
-			FSKRX_Start(s_w->rxmode & 1u);
-		}
-		s_w->warn = 0;
-		set_text(s_w->why, sizeof s_w->why, s_w->rxmode ? "1200/2400" : "1200/1800");
-	} else if (k == KEY_0) {
-		s_w->nrx = s_w->ntx = s_w->ndeny = s_w->nmiss = 0;
-		s_w->kiss.drops = s_w->kiss.ignored = 0;
-		s_w->warn = 0;
-		set_text(s_w->why, sizeof s_w->why, "CLEARED");
-	} else if (k == KEY_UP)
-		step_preset(s_w, 1);
-	else if (k == KEY_DOWN)
-		step_preset(s_w, 0);
-	else if (k == KEY_2)
+	switch (k) {
+	case KEY_AB:
+		s_w->view = VIEW_HELP;
+		break;
+	case KEY_1:
+		send_beacon(s_w, "BEACON SENT");
+		break;
+	case KEY_2:
 		tune(s_w, FREQ_EU);
-	else if (k == KEY_3)
+		break;
+	case KEY_3:
 		tune(s_w, FREQ_US);
-	else if (k == KEY_8) {
-		/* The address is taken when advertising starts: cycle BT_Raw so the new one is used. */
-		s_w->addrmode = (uint8_t)((s_w->addrmode + 2u) % 3u);
-		if (s_w->up) {
-			uint16_t h = s_w->handle;
+		break;
+	case KEY_4:
+		s_w->view = VIEW_STA;
+		s_w->view_dirty = 1;
+		break;
+	case KEY_5:
+		drop_link(s_w);
+		if (arm(s_w))
+			say(s_w, "ADVERTISE", 0);
+		break;
+	case KEY_6:
+		s_w->view = VIEW_MSG;
+		s_w->msg_sel = 0;
+		s_w->msg_stat[0] = 0;
+		s_w->view_dirty = 1;
+		break;
+	case KEY_7: {
+		char b[16];
 
-			s_w->up = 0;
-			s_w->gatt.cccd = 0;
-			gBtRaw.links = 0;
-			ll_hci_disconnect(h, 0x13);
-		}
+		s_w->bcn_mode = (uint8_t)((s_w->bcn_mode + 1u) % 4u);
+		s_w->bcn_ms = gAppsUptimeMs;
+		s_w->own_dirty = 1;
+		ps(ps(b, "BEACON "), BCN_TAG[s_w->bcn_mode]);
+		say(s_w, b, 0);
+		break;
+	}
+	case KEY_8: {
+		char b[16];
+
+		s_w->addrmode = (uint8_t)((s_w->addrmode + 2u) % 3u);
+		drop_link(s_w);
 		BT_Raw(false);
 		if (arm(s_w)) {
-			s_w->warn = 0;
-			set_text(s_w->why, sizeof s_w->why, s_w->addrmode == 2u ? "ADDR PUBLIC" : s_w->addrmode == 1u ? "ADDR STATIC" : "ADDR PRIVATE");
+			ps(ps(b, "ADDR "), ADDR_TAG[s_w->addrmode % 3u]);
+			say(s_w, b, 0);
 		}
-	} else if (k == KEY_9) {
-		/* Distance units on line 5: km, mi, NM, km... Line 5 is drawn again from the last heard frame. */
-		char text[22];
+		break;
+	}
+	case KEY_9: {
+		char text[22], b[16];
 
 		s_w->units = (uint8_t)((s_w->units + 1u) % 3u);
 		s_w->own_dirty = 1;
 		if (s_w->last_len && aprspos_line(s_w->last_frame, s_w->last_len, s_w->own_known, s_w->own_lat,
 						  s_w->own_lon, s_w->units, text))
 			set_text(s_w->last, sizeof s_w->last, text);
-		s_w->warn = 0;
-		set_text(s_w->why, sizeof s_w->why, s_w->units == 2u ? "UNITS NM" : s_w->units == 1u ? "UNITS MI" : "UNITS KM");
-	} else if (k == KEY_5) {
-		if (s_w->up) {
-			uint16_t h = s_w->handle;
-
-			s_w->up = 0;
-			s_w->gatt.cccd = 0;
-			gBtRaw.links = 0;
-			ll_hci_disconnect(h, 0x13);
+		ps(ps(b, "UNITS "), UNIT_TAG[s_w->units % 3u]);
+		say(s_w, b, 0);
+		break;
+	}
+	case KEY_0:
+		s_w->nrx = s_w->ntx = s_w->ndeny = s_w->nmiss = 0;
+		s_w->kiss.drops = s_w->kiss.ignored = 0;
+		say(s_w, "CLEARED", 0);
+		break;
+	case KEY_STAR:
+		s_w->rxmode ^= 1u;
+		s_w->own_dirty = 1;
+		if (s_w->modem) {
+			FSKRX_Stop();
+			FSKRX_Start(s_w->rxmode & 1u);
 		}
-		if (arm(s_w)) {
-			s_w->warn = 0;
-			set_text(s_w->why, sizeof s_w->why, "ADVERTISE");
-		}
+		say(s_w, s_w->rxmode ? "1200/2400" : "1200/1800", 0);
+		break;
+	case KEY_UP:
+		step_preset(s_w, 1);
+		break;
+	case KEY_DOWN:
+		step_preset(s_w, 0);
+		break;
+	default:
+		break;
 	}
 	return APPS_STAY;
 }
@@ -1251,8 +1667,8 @@ static AppsResult_t tick(bool full)
 {
 	if (!s_w) {
 		if (full) {
-			Clear("APRS KISS", "");
-			Print(3, "NO MEMORY", COLOR_WARN);
+			clr("APRS KISS", "");
+			pr(3, "NO MEMORY", COLOR_WARN);
 		}
 		return APPS_STAY;
 	}
@@ -1272,4 +1688,4 @@ static void leave(void)
 }
 
 USER_APP_RX("APRS KISS", enter, key, tick, leave,
-	"2  SET 144.800\n3  SET 144.390\n*  RX MODE\n0  CLEAR COUNTS\n5  ADVERTISE\n8  ADDRESS TYPE\n9  UNITS KM/MI/NM\nEXIT  STAYS ON");
+	"UP/DN APRS FREQ\n1 BCN  2 EU  3 NA\n4 STATIONS  5 ADV\n6 MSGS+REPLY\n7 AUTO BEACON\n8 ADDR  9 UNITS\n* RX  0 CLEAR\nA/B HELP  EXIT ON");
