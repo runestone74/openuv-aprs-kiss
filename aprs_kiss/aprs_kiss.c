@@ -64,6 +64,10 @@
  * Clean receive setup (1.93): enter(), also when the app is opened again from the background, sets FM, wide, no tones and no
  * PTT-ID, applies them and restarts the FSK receiver, as OpenUV's built-in APRS app does. The restart also
  * empties the modem's RX FIFO. Line 4 shows FSKRX_Stat(): syncs found, good frames, bad FCS.
+ *
+ * Distance units (1.94): 9 cycles the units of the distance on line 5: km (M/KM), mi (FT/MI), NM (FT/NM).
+ * Line 5 is drawn again from the last heard frame, and the status line says UNITS KM, UNITS MI or UNITS NM.
+ * The choice is kept in the app's storage with the RX mode and own position.
  */
 #include "app/userapp.h"
 #include "bt/bt.h"
@@ -77,7 +81,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.93"
+#define APP_VERSION "1.94"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -131,7 +135,10 @@ typedef struct {
 	uint16_t ntel;                     /* TEL frames queued */
 	uint8_t  own_known;                /* own position known (1.93) */
 	int32_t  own_lat, own_lon;          /* own position, hundredths of a minute */
-	uint8_t  own_dirty;                /* own position or RX mode not saved yet */
+	uint8_t  own_dirty;                /* own position, RX mode or units not saved yet */
+	uint8_t  units;                    /* distance units: 0 km, 1 mi, 2 NM (1.94) */
+	uint8_t  last_frame[KISS_PAYLOAD_MAX]; /* last heard frame shown on line 5, to draw it again in other units */
+	uint8_t  last_len;                 /* its length, 0 none or not shown as station and distance */
 } Work;
 
 static Work   *s_w;
@@ -528,7 +535,12 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 		w->rssi_last = 1;
 	w->rssi_ms = gAppsUptimeMs;
 	/* Line 5: source callsign and distance. A frame without a valid source keeps the old TNC2 text. */
-	if (aprspos_line(frame, len, w->own_known, w->own_lat, w->own_lon, text)) {
+	w->last_len = 0;
+	if (aprspos_line(frame, len, w->own_known, w->own_lat, w->own_lon, w->units, text)) {
+		if (len <= sizeof w->last_frame) {
+			memcpy(w->last_frame, frame, len);
+			w->last_len = (uint8_t)len;
+		}
 		set_text(w->last, sizeof w->last, text);
 		if (s_mode)
 			APP_ModeSay(w->last, COLOR_RX);
@@ -804,8 +816,11 @@ static const StorageFeature_t *store(void)
 	return s;
 }
 
-/* Stored record under MODE_KEY: RX mode (1 byte, as before 1.93), or RX mode, own_known and
- * own latitude and longitude (10 bytes, little endian). One record per app, so both share it. */
+/* Stored record under MODE_KEY, one record per app:
+ *   1 byte   RX mode (as before 1.93)
+ *   10 bytes RX mode, own_known, own latitude and longitude (1.93, little endian)
+ *   11 bytes the same plus distance units, 0 km, 1 mi, 2 NM (1.94)
+ * A shorter record leaves the units metric. */
 static void put32(uint8_t *p, int32_t v)
 {
 	uint32_t u = (uint32_t)v;
@@ -824,27 +839,29 @@ static int32_t get32(const uint8_t *p)
 static void load_mode(Work *w)
 {
 	const StorageFeature_t *s = store();
-	uint8_t m[10];
+	uint8_t m[11];
 	uint32_t n;
 
 	if (!s)
 		return;
 	n = s->load(MODE_KEY, m, sizeof m);
-	if ((n == 1u || n == sizeof m) && m[0] < 2u)
+	if ((n == 1u || n == 10u || n == sizeof m) && m[0] < 2u)
 		w->rxmode = m[0];
-	if (n == sizeof m && m[1] == 1u) {
+	if (n >= 10u && m[1] == 1u) {
 		w->own_lat = get32(m + 2);
 		w->own_lon = get32(m + 6);
 		if (w->own_lat >= -90 * 6000 && w->own_lat <= 90 * 6000 && w->own_lon >= -180 * 6000 && w->own_lon <= 180 * 6000)
 			w->own_known = 1;
 	}
+	if (n == sizeof m && m[10] < 3u)
+		w->units = m[10];
 }
 
 /* Returns 1 when saved. A save can be refused by the 5 s gap between saves; then it is tried later. */
 static int save_mode(Work *w)
 {
 	const StorageFeature_t *s = store();
-	uint8_t m[10];
+	uint8_t m[11];
 
 	if (!s)
 		return 1;
@@ -852,10 +869,11 @@ static int save_mode(Work *w)
 	m[1] = w->own_known;
 	put32(m + 2, w->own_lat);
 	put32(m + 6, w->own_lon);
+	m[10] = w->units;
 	return s->save(MODE_KEY, m, sizeof m) == sizeof m;
 }
 
-/* Save a changed own position (or RX mode) once the storage allows it. Only in the foreground:
+/* Save a changed own position, RX mode or units once the storage allows it. Only in the foreground:
  * the storage refuses writes from a background tick. */
 static void save_later(Work *w)
 {
@@ -1078,6 +1096,17 @@ static AppsResult_t key(KEY_Code_t k)
 			s_w->warn = 0;
 			set_text(s_w->why, sizeof s_w->why, s_w->addrmode == 2u ? "ADDR PUBLIC" : s_w->addrmode == 1u ? "ADDR STATIC" : "ADDR PRIVATE");
 		}
+	} else if (k == KEY_9) {
+		/* Distance units on line 5: km, mi, NM, km... Line 5 is drawn again from the last heard frame. */
+		char text[22];
+
+		s_w->units = (uint8_t)((s_w->units + 1u) % 3u);
+		s_w->own_dirty = 1;
+		if (s_w->last_len && aprspos_line(s_w->last_frame, s_w->last_len, s_w->own_known, s_w->own_lat,
+						  s_w->own_lon, s_w->units, text))
+			set_text(s_w->last, sizeof s_w->last, text);
+		s_w->warn = 0;
+		set_text(s_w->why, sizeof s_w->why, s_w->units == 2u ? "UNITS NM" : s_w->units == 1u ? "UNITS MI" : "UNITS KM");
 	} else if (k == KEY_5) {
 		if (s_w->up) {
 			uint16_t h = s_w->handle;
@@ -1120,4 +1149,4 @@ static void leave(void)
 }
 
 USER_APP_RX("APRS KISS", enter, key, tick, leave,
-	"2  SET 144.800\n3  SET 144.390\n*  RX MODE\n0  CLEAR COUNTS\n5  ADVERTISE\n8  ADDRESS TYPE\nEXIT  STAYS ON");
+	"2  SET 144.800\n3  SET 144.390\n*  RX MODE\n0  CLEAR COUNTS\n5  ADVERTISE\n8  ADDRESS TYPE\n9  UNITS KM/MI/NM\nEXIT  STAYS ON");

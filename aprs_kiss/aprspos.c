@@ -272,9 +272,42 @@ static unsigned put_uint(char *out, uint32_t v)
 	return k;
 }
 
-unsigned aprspos_format_distance(uint32_t m, char *out)
+unsigned aprspos_format_distance(uint32_t m, int units, char *out)
 {
 	unsigned n;
+
+	if (units == APRSPOS_MI || units == APRSPOS_NM) {
+		/* 1 ft = 0.3048 m, so feet = m * 10000 / 3048; 0.1 mi = 528 ft */
+		uint32_t ft = (uint32_t)(((uint64_t)m * 10000u + 1524u) / 3048u);
+
+		/* statute: 0.1 mi = 528 ft; nautical: 0.1 NM = 185.2 m = 607.6 ft */
+		if (units == APRSPOS_NM ? m < 186u : ft < 528u) {
+			n = put_uint(out, ft);
+			out[n++] = 'F';
+			out[n++] = 'T';
+		} else {
+			uint32_t t;
+
+			if (units == APRSPOS_NM)
+				/* tenths of a nautical mile, rounded: m / 185.2 */
+				t = (uint32_t)(((uint64_t)m * 10u + 926u) / 1852u);
+			else
+				/* tenths of a statute mile, rounded: m / 160.9344 */
+				t = (uint32_t)(((uint64_t)m * 100000u + 8046720u) / 16093440u);
+			n = put_uint(out, t / 10u);
+			out[n++] = '.';
+			out[n++] = (char)('0' + t % 10u);
+			if (units == APRSPOS_NM) {
+				out[n++] = 'N';
+				out[n++] = 'M';
+			} else {
+				out[n++] = 'M';
+				out[n++] = 'I';
+			}
+		}
+		out[n] = 0;
+		return n;
+	}
 
 	if (m < 1000u) {
 		n = put_uint(out, m);
@@ -292,7 +325,8 @@ unsigned aprspos_format_distance(uint32_t m, char *out)
 	return n;
 }
 
-unsigned aprspos_line(const uint8_t *f, unsigned len, int own_known, int32_t own_lat, int32_t own_lon, char *out)
+unsigned aprspos_line(const uint8_t *f, unsigned len, int own_known, int32_t own_lat, int32_t own_lon,
+		      int units, char *out)
 {
 	unsigned n = aprspos_source(f, len, out);
 	int32_t lat, lon;
@@ -301,7 +335,7 @@ unsigned aprspos_line(const uint8_t *f, unsigned len, int own_known, int32_t own
 		return 0;
 	if (own_known && aprspos_position(f, len, &lat, &lon)) {
 		out[n++] = ' ';
-		n += aprspos_format_distance(aprspos_distance_m(own_lat, own_lon, lat, lon), out + n);
+		n += aprspos_format_distance(aprspos_distance_m(own_lat, own_lon, lat, lon), units, out + n);
 	}
 	return n;
 }

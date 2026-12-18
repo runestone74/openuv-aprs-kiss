@@ -568,19 +568,19 @@ static void test_aprspos(void)
 		d = aprspos_distance_m(a_lat, a_lon, a_lat + 24, a_lon);        /* 0.24' = 444.5 m */
 		check(d > 440 && d < 449, "short distance in metres");
 
-		aprspos_format_distance(450, t);
+		aprspos_format_distance(450, 0, t);
 		check(!strcmp(t, "450M"), "format 450M");
-		aprspos_format_distance(0, t);
+		aprspos_format_distance(0, 0, t);
 		check(!strcmp(t, "0M"), "format 0M");
-		aprspos_format_distance(999, t);
+		aprspos_format_distance(999, 0, t);
 		check(!strcmp(t, "999M"), "format 999M");
-		aprspos_format_distance(22100, t);
+		aprspos_format_distance(22100, 0, t);
 		check(!strcmp(t, "22.1KM"), "format 22.1KM");
-		aprspos_format_distance(22149, t);
+		aprspos_format_distance(22149, 0, t);
 		check(!strcmp(t, "22.1KM"), "format rounds down");
-		aprspos_format_distance(22150, t);
+		aprspos_format_distance(22150, 0, t);
 		check(!strcmp(t, "22.2KM"), "format rounds up");
-		aprspos_format_distance(1000, t);
+		aprspos_format_distance(1000, 0, t);
 		check(!strcmp(t, "1.0KM"), "format 1.0KM");
 	}
 
@@ -589,16 +589,68 @@ static void test_aprspos(void)
 		int32_t own_lat = (int32_t)((59 + 20.06 / 60) * 6000), own_lon = (int32_t)((18 + 4.03 / 60) * 6000);
 
 		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)"!5920.06N/01804.03E>", 20);
-		aprspos_line(f, n, 1, own_lat, own_lon, out);
+		aprspos_line(f, n, 1, own_lat, own_lon, 0, out);
 		check(!strncmp(out, "SA0RUN-7 ", 9) && strstr(out, "M") && !strstr(out, "KM"), "line: same position a few metres");
 		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)"!5932.00N/01804.03E>", 20);
-		aprspos_line(f, n, 1, own_lat, own_lon, out);
+		aprspos_line(f, n, 1, own_lat, own_lon, 0, out);
 		check(!strcmp(out, "SA0RUN-7 22.1KM"), "line: SA0RUN-7 22.1KM");
-		aprspos_line(f, n, 0, own_lat, own_lon, out);
+		aprspos_line(f, n, 0, own_lat, own_lon, 0, out);
 		check(!strcmp(out, "SA0RUN-7"), "line: own position unknown, callsign only");
 		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)">status only", 12);
-		aprspos_line(f, n, 1, own_lat, own_lon, out);
+		aprspos_line(f, n, 1, own_lat, own_lon, 0, out);
 		check(!strcmp(out, "SA0RUN-7"), "line: no position, callsign only");
+	}
+
+	/* units (1.94): imperial FT/MI and nautical FT/NM */
+	{
+		char t[12];
+
+		aprspos_format_distance(0, APRSPOS_MI, t);
+		check(!strcmp(t, "0FT"), "imperial 0FT");
+		aprspos_format_distance(137, APRSPOS_MI, t);
+		check(!strcmp(t, "449FT"), "imperial 137 m = 449FT");
+		aprspos_format_distance(160, APRSPOS_MI, t);
+		check(!strcmp(t, "525FT"), "imperial 160 m = 525FT");
+		aprspos_format_distance(161, APRSPOS_MI, t);
+		check(!strcmp(t, "0.1MI"), "imperial 161 m = 528 ft = 0.1MI");
+		aprspos_format_distance(1609, APRSPOS_MI, t);
+		check(!strcmp(t, "1.0MI"), "imperial 1609 m = 1.0MI");
+		aprspos_format_distance(22050, APRSPOS_MI, t);
+		check(!strcmp(t, "13.7MI"), "imperial 22050 m = 13.7MI");
+		aprspos_format_distance(22130, APRSPOS_MI, t);
+		check(!strcmp(t, "13.8MI"), "imperial rounds up to 13.8MI");
+		aprspos_format_distance(160934, APRSPOS_MI, t);
+		check(!strcmp(t, "100.0MI"), "imperial 100.0MI");
+
+		aprspos_format_distance(137, APRSPOS_NM, t);
+		check(!strcmp(t, "449FT"), "nautical 137 m = 449FT");
+		aprspos_format_distance(185, APRSPOS_NM, t);
+		check(!strcmp(t, "607FT"), "nautical 185 m = 607FT, under 0.1 NM");
+		aprspos_format_distance(186, APRSPOS_NM, t);
+		check(!strcmp(t, "0.1NM"), "nautical 186 m = 0.1NM");
+		aprspos_format_distance(1852, APRSPOS_NM, t);
+		check(!strcmp(t, "1.0NM"), "nautical 1852 m = 1.0NM");
+		aprspos_format_distance(22039, APRSPOS_NM, t);
+		check(!strcmp(t, "11.9NM"), "nautical 22039 m = 11.9NM");
+		aprspos_format_distance(22132, APRSPOS_NM, t);
+		check(!strcmp(t, "12.0NM"), "nautical 22132 m rounds up to 12.0NM");
+		aprspos_format_distance(450, 7, t);
+		check(!strcmp(t, "450M"), "unknown units treated as metric");
+	}
+
+	/* line 5 in each unit */
+	{
+		int32_t own_lat = (int32_t)((59 + 20.06 / 60) * 6000), own_lon = (int32_t)((18 + 4.03 / 60) * 6000);
+		uint8_t f[200];
+		char out[22];
+		unsigned n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)"!5932.00N/01804.03E>", 20);
+
+		aprspos_line(f, n, 1, own_lat, own_lon, APRSPOS_KM, out);
+		check(!strcmp(out, "SA0RUN-7 22.1KM"), "line km");
+		aprspos_line(f, n, 1, own_lat, own_lon, APRSPOS_MI, out);
+		check(!strcmp(out, "SA0RUN-7 13.7MI"), "line mi");
+		aprspos_line(f, n, 1, own_lat, own_lon, APRSPOS_NM, out);
+		check(!strcmp(out, "SA0RUN-7 11.9NM"), "line NM");
 	}
 }
 
