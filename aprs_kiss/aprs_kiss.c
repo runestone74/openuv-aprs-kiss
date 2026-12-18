@@ -417,7 +417,7 @@ static const char *link_name(const Work *w)
 	if (!w->bt_ok)
 		return "NO BT";
 	if (w->up && w->gatt.cccd)
-		return "KISS";
+		return "LIVE";
 	if (w->up)
 		return "LINK";
 	return "ADV";

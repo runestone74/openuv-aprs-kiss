@@ -418,7 +418,7 @@ static const char *link_name(const Work *w)
 	if (!w->bt_ok)
 		return "NO BT";
 	if (w->up && w->gatt.cccd)
-		return "KISS";
+		return "LIVE";
 	if (w->up)
 		return "LINK";
 	return "ADV";
@@ -3384,7 +3384,7 @@ unsigned aprspos_build_ui(uint8_t *out, unsigned max, const char *dst, const cha
 {
   "name": "APRS KISS",
   "title": "APRS KISS (static address)",
-  "version": "1.98",
+  "version": "1.99",
   "category": "Digital",
   "description": "A KISS TNC over Bluetooth LE. Heard AX.25 frames go to the phone, and KISS frames from the phone are transmitted through the radio's own checks.",
   "system": "1.0.22",
