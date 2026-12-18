@@ -1,7 +1,7 @@
 {
   "name": "APRS KISS",
   "title": "APRS KISS (static address)",
-  "version": "1.92",
+  "version": "1.93",
   "category": "Digital",
   "description": "A KISS TNC over Bluetooth LE. Heard AX.25 frames go to the phone, and KISS frames from the phone are transmitted through the radio's own checks.",
   "system": "1.0.22",
@@ -10,9 +10,11 @@
     "kiss.c",
     "gatt_kiss.c",
     "fcache.c",
+    "aprspos.c",
     "kiss.h",
     "gatt_kiss.h",
-    "fcache.h"
+    "fcache.h",
+    "aprspos.h"
   ],
   "needs": "BT_Raw",
   "warning": "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."

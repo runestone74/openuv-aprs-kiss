@@ -55,11 +55,21 @@
  *
  * Telemetry (1.92): a client that writes SetHardware "TEL" gets battery and RSSI frames, at once and every 30 s
  * (kiss.h). Opt-in like AGE, so other clients never see them.
+ *
+ * Station and distance (1.93): line 5 shows the source callsign of the last heard frame and, when the
+ * frame carries a position and the radio's own position is known, the distance ("SA0RUN-7 22.1KM").
+ * Own position is learned from a position report the connected client (the watch) transmits, and kept
+ * in the app's storage together with the RX mode.
+ *
+ * Clean receive setup (1.93): enter(), also when the app is opened again from the background, sets FM, wide, no tones and no
+ * PTT-ID, applies them and restarts the FSK receiver, as OpenUV's built-in APRS app does. The restart also
+ * empties the modem's RX FIFO. Line 4 shows FSKRX_Stat(): syncs found, good frames, bad FCS.
  */
 #include "app/userapp.h"
 #include "bt/bt.h"
 #include "radio/ax25.h"
 #include "radio/fskrx.h"
+#include "aprspos.h"
 #include "store/name.h"
 #include "kiss.h"
 #include "gatt_kiss.h"
@@ -67,7 +77,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.92"
+#define APP_VERSION "1.93"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -119,6 +129,9 @@ typedef struct {
 	uint32_t rssi_ms;                  /* when that was */
 	uint32_t tel_ms;                   /* when the last TEL frame was queued */
 	uint16_t ntel;                     /* TEL frames queued */
+	uint8_t  own_known;                /* own position known (1.93) */
+	int32_t  own_lat, own_lon;          /* own position, hundredths of a minute */
+	uint8_t  own_dirty;                /* own position or RX mode not saved yet */
 } Work;
 
 static Work   *s_w;
@@ -514,7 +527,12 @@ static void heard(Work *w, const uint8_t *frame, unsigned len)
 	if (!w->rssi_last)
 		w->rssi_last = 1;
 	w->rssi_ms = gAppsUptimeMs;
-	if (AX25_ToText(frame, len, text, sizeof text)) {
+	/* Line 5: source callsign and distance. A frame without a valid source keeps the old TNC2 text. */
+	if (aprspos_line(frame, len, w->own_known, w->own_lat, w->own_lon, text)) {
+		set_text(w->last, sizeof w->last, text);
+		if (s_mode)
+			APP_ModeSay(w->last, COLOR_RX);
+	} else if (AX25_ToText(frame, len, text, sizeof text)) {
 		for (i = 0; text[i]; i++)
 			if (text[i] >= 'a' && text[i] <= 'z')
 				text[i] = (char)(text[i] - 32);
@@ -633,6 +651,21 @@ static void poll_rx(Work *w)
 	}
 }
 
+/* Own position: a position report sent by the client through KISS. */
+static void learn_own(Work *w, const uint8_t *frame, unsigned len)
+{
+	int32_t lat, lon;
+
+	if (!len || !aprspos_position(frame, len, &lat, &lon))
+		return;
+	if (w->own_known && lat == w->own_lat && lon == w->own_lon)
+		return;
+	w->own_lat = lat;
+	w->own_lon = lon;
+	w->own_known = 1;
+	w->own_dirty = 1;
+}
+
 static void try_tx(Work *w)
 {
 	uint8_t frame[KISS_AIR_MAX];
@@ -657,6 +690,7 @@ static void try_tx(Work *w)
 	w->csma_start = 0;
 	if (!n)
 		return;
+	learn_own(w, frame, n >= 2u ? n - 2u : 0u);   /* the watch's own position report, FCS left off */
 	why = RADIO_TxRefusal();
 	if (why) {
 		w->ndeny++;
@@ -770,21 +804,63 @@ static const StorageFeature_t *store(void)
 	return s;
 }
 
+/* Stored record under MODE_KEY: RX mode (1 byte, as before 1.93), or RX mode, own_known and
+ * own latitude and longitude (10 bytes, little endian). One record per app, so both share it. */
+static void put32(uint8_t *p, int32_t v)
+{
+	uint32_t u = (uint32_t)v;
+
+	p[0] = (uint8_t)u;
+	p[1] = (uint8_t)(u >> 8);
+	p[2] = (uint8_t)(u >> 16);
+	p[3] = (uint8_t)(u >> 24);
+}
+
+static int32_t get32(const uint8_t *p)
+{
+	return (int32_t)((uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24);
+}
+
 static void load_mode(Work *w)
 {
 	const StorageFeature_t *s = store();
-	uint8_t m = 0;
+	uint8_t m[10];
+	uint32_t n;
 
-	if (s && s->load(MODE_KEY, &m, 1) == 1u && m < 2u)
-		w->rxmode = m;
+	if (!s)
+		return;
+	n = s->load(MODE_KEY, m, sizeof m);
+	if ((n == 1u || n == sizeof m) && m[0] < 2u)
+		w->rxmode = m[0];
+	if (n == sizeof m && m[1] == 1u) {
+		w->own_lat = get32(m + 2);
+		w->own_lon = get32(m + 6);
+		if (w->own_lat >= -90 * 6000 && w->own_lat <= 90 * 6000 && w->own_lon >= -180 * 6000 && w->own_lon <= 180 * 6000)
+			w->own_known = 1;
+	}
 }
 
-static void save_mode(Work *w)
+/* Returns 1 when saved. A save can be refused by the 5 s gap between saves; then it is tried later. */
+static int save_mode(Work *w)
 {
 	const StorageFeature_t *s = store();
+	uint8_t m[10];
 
-	if (s)
-		s->save(MODE_KEY, &w->rxmode, 1);
+	if (!s)
+		return 1;
+	m[0] = w->rxmode;
+	m[1] = w->own_known;
+	put32(m + 2, w->own_lat);
+	put32(m + 6, w->own_lon);
+	return s->save(MODE_KEY, m, sizeof m) == sizeof m;
+}
+
+/* Save a changed own position (or RX mode) once the storage allows it. Only in the foreground:
+ * the storage refuses writes from a background tick. */
+static void save_later(Work *w)
+{
+	if (w->own_dirty && save_mode(w))
+		w->own_dirty = 0;
 }
 
 static void line_put(char dst[22], const char *src)
@@ -855,9 +931,16 @@ static void draw(Work *w, int force)
 	o = PutInt(o, w->nmiss);
 	o = Put(o, " I");
 	o = PutInt(o, w->kiss.ignored);
-	if (w->ntel) {
-		o = Put(o, " TEL");
-		PutInt(o, w->ntel);
+	{
+		/* Modem diagnostics (1.93): syncs found, good frames, frames with a bad FCS. */
+		const FskRxStat_t *st = FSKRX_Stat();
+
+		o = Put(o, " S");
+		o = PutInt(o, st ? st->syncs : 0);
+		o = Put(o, " G");
+		o = PutInt(o, st ? st->frames : 0);
+		o = Put(o, " B");
+		PutInt(o, st ? st->bad : 0);
 	}
 	line_put(lines[4], b);
 	line_put(lines[5], w->last[0] ? w->last : "NO STATION YET");
@@ -904,6 +987,23 @@ static void tune(Work *w, uint32_t hz)
 	set_text(w->why, sizeof w->why, hz == FREQ_EU ? "144.800" : "144.390");
 }
 
+/* FM, wide, no tones, no PTT-ID, as OpenUV's built-in APRS app sets them when it opens, then the FSK
+ * receiver is started again. Starting it programs the modem anew and empties its RX FIFO, so a narrow
+ * channel, a CTCSS/DCS tone or a half-read packet cannot keep it from receiving. */
+static void rx_setup(Work *w)
+{
+	gVfo.mod = MOD_FM;
+	gVfo.narrow = false;
+	gVfo.rx_tone = 0;
+	gVfo.tx_tone = 0;
+	gVfo.ptt_id = 0;
+	RADIO_Apply();
+	if (w->modem)
+		FSKRX_Stop();
+	FSKRX_Start(w->rxmode & 1u);
+	w->modem = 1;
+}
+
 static void behind(bool run)
 {
 	if (!s_w)
@@ -933,9 +1033,9 @@ static void enter(void)
 		load_mode(w);
 		s_w = w;
 		arm(w);
-		FSKRX_Start(w->rxmode & 1u);
-		w->modem = 1;
 	}
+	if (s_w)
+		rx_setup(s_w);
 }
 
 static AppsResult_t key(KEY_Code_t k)
@@ -946,7 +1046,7 @@ static AppsResult_t key(KEY_Code_t k)
 		return APPS_STAY;
 	if (k == KEY_STAR) {
 		s_w->rxmode ^= 1u;
-		save_mode(s_w);
+		s_w->own_dirty = 1;                /* saved with the own position, retried if the 5 s gap refuses it */
 		if (s_w->modem) {
 			FSKRX_Stop();
 			FSKRX_Start(s_w->rxmode & 1u);
@@ -1006,6 +1106,7 @@ static AppsResult_t tick(bool full)
 	}
 	ensure(s_w);
 	work(s_w);
+	save_later(s_w);
 	draw(s_w, full);
 	return APPS_STAY;
 }

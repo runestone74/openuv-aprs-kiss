@@ -7,6 +7,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 static int fails;
 
@@ -450,8 +451,160 @@ static void test_tel(void)
 	check(kiss_encode_tel(1, 1, 1, 1, 1, out, 8) == 0, "TEL: short buffer refused");
 }
 
+/* ---- APRS station, position and distance (1.93) ---- */
+#include "aprspos.h"
+#include <math.h>
+
+/* AX.25 UI frame: dst, src with SSID, optional digi, control 03, PID F0, info. */
+static unsigned apos_frame(uint8_t *f, const char *dst, const char *src, int digi, const uint8_t *info, unsigned ilen)
+{
+	unsigned n = 0, i;
+	char call[7];
+	int ssid;
+	const char *dash;
+
+	for (int a = 0; a < (digi ? 3 : 2); a++) {
+		const char *c = a == 0 ? dst : a == 1 ? src : "WIDE1-1";
+		dash = strchr(c, '-');
+		memset(call, ' ', 6);
+		for (i = 0; i < 6 && c[i] && c[i] != '-'; i++)
+			call[i] = c[i];
+		ssid = dash ? atoi(dash + 1) : 0;
+		for (i = 0; i < 6; i++)
+			f[n++] = (uint8_t)(call[i] << 1);
+		f[n++] = (uint8_t)(0x60 | ssid << 1 | (a == (digi ? 2 : 1) ? 1 : 0));
+	}
+	f[n++] = 0x03;
+	f[n++] = 0xF0;
+	memcpy(f + n, info, ilen);
+	return n + ilen;
+}
+
+static void check_pos(const char *dst, const char *src, int digi, const char *info, double lat, double lon, const char *msg)
+{
+	uint8_t f[200];
+	unsigned n = apos_frame(f, dst, src, digi, (const uint8_t *)info, (unsigned)strlen(info));
+	int32_t la = 0, lo = 0;
+
+	if (!aprspos_position(f, n, &la, &lo)) {
+		fprintf(stderr, "FAIL %s: no position\n", msg);
+		fails++;
+		return;
+	}
+	if (fabs(la / 6000.0 - lat) > 0.0005 || fabs(lo / 6000.0 - lon) > 0.0005) {
+		fprintf(stderr, "FAIL %s: got %.5f %.5f want %.5f %.5f\n", msg, la / 6000.0, lo / 6000.0, lat, lon);
+		fails++;
+	}
+}
+
+static void test_aprspos(void)
+{
+	uint8_t f[200];
+	char out[22];
+	unsigned n;
+	int32_t la, lo;
+
+	/* source callsign */
+	n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)">status", 7);
+	check(aprspos_source(f, n, out) == 8 && !strcmp(out, "SA0RUN-7"), "source SA0RUN-7");
+	n = apos_frame(f, "APAT16", "SM0ABC", 0, (const uint8_t *)">status", 7);
+	check(aprspos_source(f, n, out) == 6 && !strcmp(out, "SM0ABC"), "source SM0ABC no SSID");
+	n = apos_frame(f, "APAT16", "SA0RUN-12", 0, (const uint8_t *)">status", 7);
+	check(aprspos_source(f, n, out) && !strcmp(out, "SA0RUN-12"), "source SSID 12");
+	check(!aprspos_source(f, 10, out), "source: short frame rejected");
+
+	/* uncompressed */
+	check_pos("APAT16", "SA0RUN-7", 1, "!4903.50N/07201.75W-", 49 + 3.50 / 60, -(72 + 1.75 / 60), "uncompressed !");
+	check_pos("APAT16", "SA0RUN-7", 0, "=5920.06N/01804.03E>", 59 + 20.06 / 60, 18 + 4.03 / 60, "uncompressed = Stockholm");
+	check_pos("APAT16", "SA0RUN-7", 0, "/092345z4903.50S/07201.75E-", -(49 + 3.50 / 60), 72 + 1.75 / 60, "uncompressed / timestamp, S E");
+	check_pos("APAT16", "SA0RUN-7", 0, "@092345z4903.50N/07201.75W-", 49 + 3.50 / 60, -(72 + 1.75 / 60), "uncompressed @ timestamp");
+	check_pos("APAT16", "SA0RUN-7", 0, "!4903.5 N/07201.7 W-", 49 + 3.5 / 60, -(72 + 1.7 / 60), "uncompressed ambiguity spaces");
+	n = apos_frame(f, "APAT16", "SA0RUN-7", 0, (const uint8_t *)">no position", 12);
+	check(!aprspos_position(f, n, &la, &lo), "status report has no position");
+	n = apos_frame(f, "APAT16", "SA0RUN-7", 0, (const uint8_t *)"!49xx.50N/07201.75W-", 20);
+	check(!aprspos_position(f, n, &la, &lo), "bad digits rejected");
+
+	/* compressed: the APRS 1.0.1 example, /5L!!<*e7> sT, 49 03.50 N, 072 01.75 W */
+	check_pos("APAT16", "SA0RUN-7", 0, "!/5L!!<*e7> sT", 49 + 30.0 / 60, -(72 + 45.0 / 60), "compressed");
+	check_pos("APAT16", "SA0RUN-7", 0, "=/5L!!<*e7> sT", 49 + 30.0 / 60, -(72 + 45.0 / 60), "compressed =");
+	n = apos_frame(f, "APAT16", "SA0RUN-7", 0, (const uint8_t *)"!/5L!\x01<*e7>", 12);
+	check(!aprspos_position(f, n, &la, &lo), "compressed out-of-range base 91 rejected");
+
+	/* Mic-E: the APRS 1.0.1 chapter 10 example, S32UVT and INFO: 33 25.64 N, 112 07.74 W */
+	{
+		static const uint8_t info[] = { 0x60, '(', '_', 'f', 'n', '"', 'O', 'j', '/', ']', 'c' };
+		n = apos_frame(f, "S32UVT", "SA0RUN-7", 1, info, sizeof info);
+		check(aprspos_position(f, n, &la, &lo), "Mic-E parses");
+		if (fabs(la / 6000.0 - (33 + 25.64 / 60)) > 0.0005 || fabs(lo / 6000.0 + (112 + 7.74 / 60)) > 0.0005) {
+			fprintf(stderr, "FAIL Mic-E: got %.5f %.5f\n", la / 6000.0, lo / 6000.0);
+			fails++;
+		}
+		/* the same, sent with the 0x1C Mic-E data type */
+		f[n - sizeof info] = 0x1C;
+		check(aprspos_position(f, n, &la, &lo) && fabs(lo / 6000.0 + (112 + 7.74 / 60)) < 0.0005, "Mic-E 0x1C parses");
+	}
+
+	/* distance */
+	{
+		int32_t a_lat = (int32_t)(59.5 * 6000), a_lon = (int32_t)(18.0 * 6000);
+		uint32_t d;
+		char t[12];
+
+		check(aprspos_distance_m(a_lat, a_lon, a_lat, a_lon) == 0, "distance to itself 0");
+		d = aprspos_distance_m(a_lat, a_lon, a_lat + 6000, a_lon);      /* 1 degree north = 111.12 km */
+		check(d > 111000 && d < 111250, "1 degree latitude about 111.1 km");
+		d = aprspos_distance_m(0, 0, 0, 6000);                          /* 1 degree east at equator */
+		check(d > 111000 && d < 111250, "1 degree longitude at equator about 111.1 km");
+		d = aprspos_distance_m(a_lat, a_lon, a_lat, a_lon + 6000);      /* 1 degree east at 59.5 N: * cos 59.5 */
+		check(d > 56300 && d < 56600, "1 degree longitude at 59.5 N about 56.4 km");
+		d = aprspos_distance_m(a_lat, a_lon, a_lat + 600, a_lon + 600); /* 6' north, 6' east */
+		{
+			double y = 6 * 1852.0, x = 6 * 1852.0 * cos(59.55 * 3.141592653589793 / 180);
+			double e = sqrt(x * x + y * y);
+			check(fabs(d - e) < e * 0.003 + 2, "diagonal within 0.3 % of equirectangular");
+		}
+		d = aprspos_distance_m(0, 179 * 6000 + 3000, 0, -(179 * 6000 + 3000));  /* across the date line: 1 degree */
+		check(d > 111000 && d < 111250, "date line wrap");
+		d = aprspos_distance_m(a_lat, a_lon, a_lat + 24, a_lon);        /* 0.24' = 444.5 m */
+		check(d > 440 && d < 449, "short distance in metres");
+
+		aprspos_format_distance(450, t);
+		check(!strcmp(t, "450M"), "format 450M");
+		aprspos_format_distance(0, t);
+		check(!strcmp(t, "0M"), "format 0M");
+		aprspos_format_distance(999, t);
+		check(!strcmp(t, "999M"), "format 999M");
+		aprspos_format_distance(22100, t);
+		check(!strcmp(t, "22.1KM"), "format 22.1KM");
+		aprspos_format_distance(22149, t);
+		check(!strcmp(t, "22.1KM"), "format rounds down");
+		aprspos_format_distance(22150, t);
+		check(!strcmp(t, "22.2KM"), "format rounds up");
+		aprspos_format_distance(1000, t);
+		check(!strcmp(t, "1.0KM"), "format 1.0KM");
+	}
+
+	/* line 5 */
+	{
+		int32_t own_lat = (int32_t)((59 + 20.06 / 60) * 6000), own_lon = (int32_t)((18 + 4.03 / 60) * 6000);
+
+		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)"!5920.06N/01804.03E>", 20);
+		aprspos_line(f, n, 1, own_lat, own_lon, out);
+		check(!strncmp(out, "SA0RUN-7 ", 9) && strstr(out, "M") && !strstr(out, "KM"), "line: same position a few metres");
+		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)"!5932.00N/01804.03E>", 20);
+		aprspos_line(f, n, 1, own_lat, own_lon, out);
+		check(!strcmp(out, "SA0RUN-7 22.1KM"), "line: SA0RUN-7 22.1KM");
+		aprspos_line(f, n, 0, own_lat, own_lon, out);
+		check(!strcmp(out, "SA0RUN-7"), "line: own position unknown, callsign only");
+		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)">status only", 12);
+		aprspos_line(f, n, 1, own_lat, own_lon, out);
+		check(!strcmp(out, "SA0RUN-7"), "line: no position, callsign only");
+	}
+}
+
 int main(void)
 {
+	test_aprspos();
 	test_fcs();
 	test_roundtrip();
 	test_commands();
