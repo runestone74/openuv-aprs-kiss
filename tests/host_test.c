@@ -81,7 +81,7 @@ static void test_commands(void)
 {
 	Kiss k;
 	uint8_t cmd[] = {
-		KISS_FEND, 0x01, 50, KISS_FEND,
+		KISS_FEND, 0x01, 30, KISS_FEND,
 		KISS_FEND, 0x22, 63, KISS_FEND,
 		KISS_FEND, 0x03, 10, KISS_FEND,
 		KISS_FEND, 0x04, 5, KISS_FEND,
@@ -93,14 +93,15 @@ static void test_commands(void)
 
 	kiss_init(&k);
 	check(feed(&k, cmd, sizeof cmd) == 0, "commands do not queue air frames");
-	check(k.txdelay_ms == 500, "TX delay is 50 x 10 ms");
+	check(k.txdelay_ms == 300, "TX delay default is 30 x 10 ms");
+	check(k.txdelay_ms == 300, "TX delay is 30 x 10 ms");
 	check(k.persist == 63, "persistence");
 	check(k.slot_ms == 100, "slot time is 10 x 10 ms");
 	check(k.txtail_ms == 50, "TX tail is stored");
 	check(k.fullduplex == 1, "full duplex on");
 	check(k.ignored == 3, "SetHardware, Return and an unknown command are ignored");
 	kiss_parser_reset(&k);
-	check(k.txdelay_ms == 500 && k.fullduplex == 1, "a new link keeps the parameters");
+	check(k.txdelay_ms == 300 && k.fullduplex == 1, "a new link keeps the parameters");
 }
 
 static void test_drops(void)
@@ -148,6 +149,8 @@ static void test_drops(void)
 static void test_preamble(void)
 {
 	check(kiss_preamble_flags(500) == 75, "500 ms is 75 flags");
+	check(kiss_preamble_flags(300) == 45, "300 ms (TXDELAY 30) is 45 flags");
+	check(kiss_preamble_flags(2550) == 150, "TXDELAY 255 stops at 150 flags");
 	check(kiss_preamble_flags(0) == 8, "no delay still sends 8 flags");
 	check(kiss_preamble_flags(5000) == 150, "a long delay stops at 150 flags");
 }
@@ -747,10 +750,84 @@ static void test_v197(void)
 	}
 }
 
+static void test_csma_198(void)
+{
+	Kiss k;
+	uint32_t next;
+	uint8_t frame[20];
+	unsigned i, sent, roll;
+
+	kiss_init(&k);
+	/* KISS parameter commands: TXDELAY 30, persistence 100, slot time 25, TXTAIL, full duplex 0 */
+	{
+		static const uint8_t cmd[] = {
+			KISS_FEND, 0x01, 30, KISS_FEND,
+			KISS_FEND, 0x02, 100, KISS_FEND,
+			KISS_FEND, 0x03, 25, KISS_FEND,
+			KISS_FEND, 0x04, 7, KISS_FEND,
+			KISS_FEND, 0x05, 0, KISS_FEND
+		};
+		kiss_write(&k, cmd, sizeof cmd);
+		check(k.txdelay_ms == 300 && k.persist == 100 && k.slot_ms == 250, "commands 1, 2, 3 set delay, persistence, slot");
+		check(k.txtail_ms == 70 && k.fullduplex == 0, "TXTAIL stored, full duplex 0 keeps half duplex");
+	}
+	k.fullduplex = 0;
+	k.slot_ms = 100;
+	k.persist = 255;
+
+	/* busy: never sends, and the slot timer restarts while the channel is busy */
+	next = 1000;
+	check(kiss_csma(&k, 1, 1050, 1000, &next, 0) == 0 && next == 1150, "busy restarts the slot timer");
+	check(kiss_csma(&k, 1, 1200, 1000, &next, 0) == 0 && next == 1300, "still busy, still waiting");
+	/* idle but the slot after the busy period has not passed */
+	check(kiss_csma(&k, 0, 1250, 1000, &next, 0) == 0, "idle before the slot ends waits");
+	check(kiss_csma(&k, 0, 1300, 1000, &next, 0) == 1, "idle after the slot sends with persistence 255");
+
+	/* persistence gating: P(send) = (p + 1) / 256, one roll per idle slot */
+	k.persist = 63;
+	next = 0;
+	check(kiss_csma(&k, 0, 0, 0, &next, 63) == 1, "roll 63 <= 63 sends");
+	next = 0;
+	check(kiss_csma(&k, 0, 0, 0, &next, 64) == 0 && next == 100, "roll 64 > 63 waits one slot");
+	check(kiss_csma(&k, 0, 50, 0, &next, 0) == 0, "no second roll inside the slot");
+	k.persist = 0;
+	next = 0;
+	check(kiss_csma(&k, 0, 0, 0, &next, 0) == 1, "persistence 0 sends only on roll 0");
+	next = 0;
+	check(kiss_csma(&k, 0, 0, 0, &next, 1) == 0, "persistence 0 waits on roll 1");
+	next = 0;
+	check(kiss_csma(&k, 0, 10000, 0, &next, 255) == 1, "persistence 0 still sends after 10 s clear");
+	next = 0;
+	check(kiss_csma(&k, 1, 20000, 0, &next, 0) == 0, "a busy channel never sends, even after 10 s");
+
+	/* statistical check of the idle gating over all 256 rolls */
+	for (sent = 0, roll = 0; roll < 256u; roll++) {
+		k.persist = 63;
+		next = 0;
+		sent += (unsigned)kiss_csma(&k, 0, 0, 0, &next, (int)roll);
+	}
+	check(sent == 64, "persistence 63 sends on 64 of 256 rolls");
+
+	/* self-built frames share the KISS TX queue */
+	kiss_init(&k);
+	for (i = 0; i < sizeof frame; i++)
+		frame[i] = (uint8_t)i;
+	check(kiss_queue(&k, frame, sizeof frame) == 1 && kiss_pending(&k) == 1, "kiss_queue adds a frame");
+	check(kiss_queue(&k, frame, sizeof frame) == 1 && kiss_pending(&k) == 2, "kiss_queue adds a second frame");
+	check(kiss_queue(&k, frame, sizeof frame) == 0 && k.drops == 1, "kiss_queue refuses a third frame");
+	{
+		uint8_t out[32];
+		unsigned n = kiss_take(&k, out, sizeof out);
+
+		check(n == sizeof frame && !memcmp(out, frame, sizeof frame), "queued frame comes back unchanged, first in first out");
+	}
+}
+
 int main(void)
 {
 	test_aprspos();
 	test_v197();
+	test_csma_198();
 	test_fcs();
 	test_roundtrip();
 	test_commands();

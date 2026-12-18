@@ -75,6 +75,8 @@ uint16_t kiss_fcs(const uint8_t *p, unsigned n);
 /* Bytes from the phone. Newly queued air frames (payload + FCS) are counted. */
 unsigned kiss_write(Kiss *k, const uint8_t *p, unsigned n);
 int      kiss_pending(const Kiss *k);
+/* Queue one air frame (payload + FCS), for frames this app builds itself. 0 if the queue is full. */
+int      kiss_queue(Kiss *k, const uint8_t *frame, unsigned n);
 /* One queued air frame, including FCS. 0 if the queue is empty or max is short. */
 unsigned kiss_take(Kiss *k, uint8_t *out, unsigned max);
 /* One KISS data frame around an FCS-less AX.25 frame. 0 if it does not fit. */

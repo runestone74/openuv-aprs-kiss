@@ -14,7 +14,7 @@ void kiss_init(Kiss *k)
 
 	for (i = 0; i < sizeof *k; i++)
 		((uint8_t *)k)[i] = 0;
-	k->txdelay_ms = 500;                                   /* KISS 50 x 10 ms */
+	k->txdelay_ms = 300;                                   /* KISS 30 x 10 ms, as in aprs-pro */
 	k->persist = 63;
 	k->slot_ms = 100;                                      /* KISS 10 x 10 ms */
 }
@@ -40,7 +40,6 @@ uint16_t kiss_fcs(const uint8_t *p, unsigned n)
 static void finish(Kiss *k)
 {
 	uint16_t f;
-	uint8_t slot;
 
 	if (!k->got)
 		return;
@@ -69,18 +68,31 @@ static void finish(Kiss *k)
 		}
 		return;
 	}
-	if (k->bad || k->esc || k->over || k->n < KISS_PAYLOAD_MIN || k->qn >= KISS_AIR_SLOTS) {
+	if (k->bad || k->esc || k->over || k->n < KISS_PAYLOAD_MIN) {
 		k->drops++;
 		return;
 	}
-	slot = (uint8_t)((k->qh + k->qn) % KISS_AIR_SLOTS);
-	memcpy(k->q[slot], k->buf, k->n);
 	f = kiss_fcs(k->buf, k->n);
-	k->q[slot][k->n] = (uint8_t)f;
-	k->q[slot][k->n + 1u] = (uint8_t)(f >> 8);
-	k->qlen[slot] = (uint16_t)(k->n + 2u);
+	k->buf[k->n] = (uint8_t)f;
+	k->buf[k->n + 1u] = (uint8_t)(f >> 8);
+	if (kiss_queue(k, k->buf, k->n + 2u))
+		k->accepted++;
+}
+
+/* Queue one air frame (payload + FCS). Returns 0 and counts a drop when the queue is full. */
+int kiss_queue(Kiss *k, const uint8_t *frame, unsigned n)
+{
+	uint8_t slot;
+
+	if (k->qn >= KISS_AIR_SLOTS || n > KISS_AIR_MAX) {
+		k->drops++;
+		return 0;
+	}
+	slot = (uint8_t)((k->qh + k->qn) % KISS_AIR_SLOTS);
+	memcpy(k->q[slot], frame, n);
+	k->qlen[slot] = (uint16_t)n;
 	k->qn++;
-	k->accepted++;
+	return 1;
 }
 
 static void byte_in(Kiss *k, uint8_t b)
@@ -200,20 +212,21 @@ int kiss_csma(const Kiss *k, int carrier, uint32_t now, uint32_t start,
 {
 	uint16_t slot = k->slot_ms ? k->slot_ms : 10u;
 
-	if ((int32_t)(now - *next) < 0)
-		return 0;
 	if (k->fullduplex)
 		return 1;
 	if (carrier) {
+		/* Busy: the slot timer starts again when the channel goes idle (aprs-pro kiss_ready). */
 		*next = now + slot;
 		return 0;
 	}
-	if ((uint32_t)(now - start) >= 10000u)
-		return 1;
-	if (k->persist >= 255u || (roll & 255) < k->persist)
-		return 1;
+	if ((int32_t)(now - *next) < 0)
+		return 0;                          /* idle, but this slot has not passed yet */
 	*next = now + slot;
-	return 0;
+	/* KISS: P(transmit) = (p + 1) / 256, so p = 255 always sends and p = 0 sends on 1 roll in 256 */
+	if ((unsigned)(roll & 255) <= k->persist)
+		return 1;
+	/* Safety net: a clear channel for 10 s sends anyway, so persistence 0 cannot hold a frame. */
+	return (uint32_t)(now - start) >= 10000u;
 }
 
 unsigned kiss_encode_cmd(uint8_t cmd, const uint8_t *p, unsigned n, uint8_t *out, unsigned max)

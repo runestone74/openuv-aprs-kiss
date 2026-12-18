@@ -91,7 +91,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.97"
+#define APP_VERSION "1.98"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -645,12 +645,25 @@ static void pump_out(Work *w)
 
 static int tx_frame(Work *w, const uint8_t *frame, unsigned n, const char *ok_msg);
 
+static __attribute__((noinline)) int queue_tx(Work *w, const uint8_t *frame, unsigned n, const char *ok_msg)
+{
+	if (!kiss_queue(&w->kiss, frame, n)) {
+		say(w, "TX QUEUE FULL", 1);
+		return 0;
+	}
+	if (ok_msg)
+		say(w, ok_msg, 0);
+	return 1;
+}
+
+/* 1.98: frames this app builds itself (beacon, auto-ACK, quick reply) join the KISS TX queue, so they
+ * wait for a clear channel and use the KISS persistence and slot time like frames from the phone. */
 static __attribute__((noinline)) int tx_ui(Work *w, const uint8_t *info, unsigned ilen, const char *ok_msg)
 {
 	uint8_t txf[128];
 	unsigned tlen = ilen ? AX25_BuildUi(txf, sizeof txf, "APZUV5", w->own_call, "WIDE1-1,WIDE2-1", info, ilen) : 0u;
 
-	return tlen ? tx_frame(w, txf, tlen, ok_msg) : 0;
+	return tlen ? queue_tx(w, txf, tlen, ok_msg) : 0;
 }
 
 static __attribute__((noinline)) void record_station(Work *w, const uint8_t *frame, unsigned len)
@@ -726,7 +739,8 @@ static __attribute__((noinline)) void handle_msg(Work *w, const uint8_t *frame, 
 	if (w->view == VIEW_MSG)
 		w->view_dirty = 1;
 	/* Auto-ACK only when no BLE client is subscribed, so we do not collide with the watch. */
-	if (msgno[0] && !(w->up && w->gatt.cccd) && (uint32_t)(gAppsUptimeMs - w->ack_ms) >= 3000u) {
+	if (msgno[0] && !(w->up && w->gatt.cccd) &&
+	    (uint32_t)(gAppsUptimeMs - w->ack_ms) >= 3000u) {
 		uint8_t info[24];
 		unsigned ilen = aprspos_build_ack_info(from, msgno, info, sizeof info);
 
@@ -952,7 +966,7 @@ static void send_beacon(Work *w, const char *ok_msg)
 	fcs = kiss_fcs(frame, w->bcn_len);
 	frame[w->bcn_len] = (uint8_t)fcs;
 	frame[w->bcn_len + 1u] = (uint8_t)(fcs >> 8);
-	tx_frame(w, frame, (unsigned)w->bcn_len + 2u, ok_msg);
+	queue_tx(w, frame, (unsigned)w->bcn_len + 2u, ok_msg);
 }
 
 static const uint8_t BCN_MIN[4] = { 0u, 10u, 15u, 30u };
@@ -1580,7 +1594,7 @@ static AppsResult_t key(KEY_Code_t k)
 		s_w->view = VIEW_HELP;
 		break;
 	case KEY_1:
-		send_beacon(s_w, "BEACON SENT");
+		send_beacon(s_w, "BEACON QUEUED");
 		break;
 	case KEY_2:
 		tune(s_w, FREQ_EU);

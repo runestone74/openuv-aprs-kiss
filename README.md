@@ -43,7 +43,7 @@ The app is built on the firmware's web page, not by flashing a system image.
 1. Open [the app builder](https://megathelegend.github.io/Open-UV5R-Mini/remote.html#make) in a browser.
 2. Give it this `aprs_kiss` folder (`manifest.json` and the seven source files).
 3. Build it and install it over the programming cable, or over BT SERIAL if the radio's Bluetooth menu is already on.
-4. On the radio, open it from **MENU → APPS → APRS KISS**, or from the **BLUETOOTH** list.
+4. On the radio, open it from **MENU -> APPS -> APRS KISS**, or from the **BLUETOOTH** list.
 
 To keep it running on the main screen, set **MODULATION** to **APRS KISS**. That is a different mode from the built-in APRS app. The two cannot share the modem. If MODULATION stays on APRS, this app is stopped and APRS starts again. FM does not do that. **EXIT** leaves this app running; with MODULATION set to APRS KISS the mode takes it over within a few seconds.
 
@@ -72,7 +72,7 @@ A KISS data frame is `C0`, command `00` (port nibble ignored), the AX.25 bytes w
 | Command | What it does |
 | --- | --- |
 | `0x00` data | Queued and transmitted, up to two frames. Payload 16 to 240 bytes, then the FCS. |
-| `0x01` TX delay | Units of 10 ms. Default 50 (500 ms). Becomes the opening flags, at least 8 and at most 150. |
+| `0x01` TX delay | Units of 10 ms. Default 30 (300 ms) since 1.98, as in aprs-pro. Becomes the opening flags, at least 8 and at most 150. |
 | `0x02` persistence | 0 to 255. Default 63. |
 | `0x03` slot time | Units of 10 ms. Default 10 (100 ms). A value of 0 is treated as 10 ms. |
 | `0x04` TX tail | Stored and shown as `TL`. Not applied on the air: `RADIO_SendAfsk` always ends with 3 flags, and an app cannot change that. |
@@ -80,7 +80,9 @@ A KISS data frame is `C0`, command `00` (port nibble ignored), the AX.25 bytes w
 | `0x06` SetHardware | Payload `AGE` asks for dated cached frames (see [Store and forward](#store-and-forward)). Anything else is ignored. The link stays in KISS. |
 | `0x0F` Return | Ignored. The link stays in KISS. |
 
-A persistence of 0 would never win the roll. After 10 seconds of a clear channel the frame is sent anyway. The screen counts received frames (`R`), transmissions (`T`), refusals (`Y`), dropped KISS frames (`D`), frames that did not fit toward the phone (`M`), ignored commands (`I`), and frames waiting in the cache (`C`).
+Channel access (1.98, after aprs-pro `kiss_ready`): while `RADIO_Carrier()` says the channel is busy, a queued frame waits and the slot timer starts again. Once the channel is idle, the app waits one slot time and then rolls a random number 0 to 255 once per slot. It sends when the roll is at most the persistence, so the chance per slot is (persistence + 1) / 256: persistence 255 always sends, and persistence 0 sends on 1 roll in 256. After 10 seconds of a clear channel without a winning roll the frame is sent anyway. A busy channel never forces a send. The check never blocks: it runs once per app tick, so the screen, keys and Bluetooth keep working while a frame waits. Full duplex skips the check.
+
+Since 1.98 the frames this app builds itself (manual beacon on key 1, auto-beacon, auto-ACK and quick replies) go into the same two-frame KISS TX queue and follow the same channel access. Key 1 shows `BEACON QUEUED`, then `SENT` once the frame has gone out. If the queue is full, the frame is not sent and the status line shows `TX QUEUE FULL`. Auto-ACK and auto-beacon still only run while no Bluetooth client is subscribed. The screen counts received frames (`R`), transmissions (`T`), refusals (`Y`), dropped KISS frames (`D`), frames that did not fit toward the phone (`M`), ignored commands (`I`), and frames waiting in the cache (`C`).
 
 ## Store and forward
 
@@ -129,7 +131,9 @@ A few more limits, all in the current firmware, and none of them need a patch:
 - TX delay, persistence, slot time, TX tail and full duplex
 - SetHardware, Return and an unknown command are ignored
 - short, broken and oversized frames are dropped, and a third frame does not fit in the queue of two
-- preamble flags for 500 ms, 0 ms and a very long delay
+- preamble flags for 500 ms, 300 ms, 0 ms and a very long delay
+- KISS commands 1 to 5 with TXDELAY 30, and self-built frames in the TX queue (`kiss_queue`, first in first out, third frame refused)
+- CSMA 1.98: busy restarts the slot timer, idle waits for the slot, persistence 63 sends on 64 of 256 rolls, persistence 0, and a busy channel never sends even after 10 s
 - CSMA: full duplex on a busy channel, a future slot, carrier sense, a slot of 0, persistence, and the 10 second ceiling
 - the cache: duplicates within 30 seconds dropped and allowed again after, oldest first, wrap-around, oldest dropped when full, mixed frame sizes
 - `AGE`: the request (also split across writes), other SetHardware payloads still ignored, the AGE frame with escaping and the 65535 cap, the END frame
