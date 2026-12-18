@@ -68,6 +68,10 @@
  * Distance units (1.94): 9 cycles the units of the distance on line 5: km (M/KM), mi (FT/MI), NM (FT/NM).
  * Line 5 is drawn again from the last heard frame, and the status line says UNITS KM, UNITS MI or UNITS NM.
  * The choice is kept in the app's storage with the RX mode and own position.
+ *
+ * Help screen (1.95): A/B switches between the status screen and a help screen with the keys. A/B or EXIT
+ * returns to the status screen. Only the drawing changes; receiving, KISS and Bluetooth go on. The status
+ * screen says "PRESS A/B FOR HELP" on its bottom row.
  */
 #include "app/userapp.h"
 #include "bt/bt.h"
@@ -81,7 +85,7 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.94"
+#define APP_VERSION "1.95"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
@@ -139,6 +143,8 @@ typedef struct {
 	uint8_t  units;                    /* distance units: 0 km, 1 mi, 2 NM (1.94) */
 	uint8_t  last_frame[KISS_PAYLOAD_MAX]; /* last heard frame shown on line 5, to draw it again in other units */
 	uint8_t  last_len;                 /* its length, 0 none or not shown as station and distance */
+	uint8_t  help;                     /* 1 while the help screen is shown (A/B, 1.95) */
+	uint8_t  help_drawn;               /* what is on the screen: 0 the status screen, 1 the help screen */
 } Work;
 
 static Work   *s_w;
@@ -909,6 +915,28 @@ static int same_screen(const Work *w, char lines[8][22], const char *right)
 	return 1;
 }
 
+/* The help screen (1.95): the keys the app uses, one per row, and how to go back. */
+static void draw_help(Work *w)
+{
+	static const char *const rows[] = {
+		"2  SET 144.800",
+		"3  SET 144.390",
+		"*  RX 1200/1800-2400",
+		"0  CLEAR COUNTERS",
+		"5  ADVERTISE AGAIN",
+		"8  BT ADDRESS TYPE",
+		"9  UNITS KM/MI/NM",
+		"EXIT  LEAVE, APP ON",
+	};
+	unsigned r;
+
+	Clear("APRS KISS HELP", link_name(w));
+	for (r = 0; r < sizeof rows / sizeof rows[0]; r++)
+		Print((int)r, rows[r], COLOR_TEXT);
+	Print(9, "A/B OR EXIT: BACK", COLOR_DIM);
+	w->help_drawn = 1;
+}
+
 static void draw(Work *w, int force)
 {
 	char b[40], lines[8][22];
@@ -916,6 +944,15 @@ static void draw(Work *w, int force)
 	const char *right = link_name(w);
 	int r;
 
+	if (w->help) {
+		if (force || !w->help_drawn)
+			draw_help(w);
+		return;
+	}
+	if (w->help_drawn) {               /* back from the help screen: draw the status screen anew */
+		w->help_drawn = 0;
+		force = 1;
+	}
 	memset(lines, 0, sizeof lines);
 	o = APPS_FormatMhz(b, gVfo.freq);
 	o = Put(o, gVfo.narrow ? " N" : " W");
@@ -978,6 +1015,7 @@ static void draw(Work *w, int force)
 			color = COLOR_DIM;
 		Print(r, lines[r], color);
 	}
+	Print(9, "PRESS A/B FOR HELP", COLOR_DIM);
 	memcpy(w->shown, lines, sizeof w->shown);
 	set_text(w->shown_right, sizeof w->shown_right, right);
 }
@@ -1058,10 +1096,18 @@ static void enter(void)
 
 static AppsResult_t key(KEY_Code_t k)
 {
+	if (s_w && s_w->help && !KEY_IS_LONG(k) && (k == KEY_EXIT || k == KEY_AB)) {
+		s_w->help = 0;                     /* EXIT closes the help screen, not the app */
+		return APPS_STAY;
+	}
 	if (k == KEY_EXIT)
 		return APPS_EXIT;
 	if (!s_w || KEY_IS_LONG(k))
 		return APPS_STAY;
+	if (k == KEY_AB) {
+		s_w->help = 1;
+		return APPS_STAY;
+	}
 	if (k == KEY_STAR) {
 		s_w->rxmode ^= 1u;
 		s_w->own_dirty = 1;                /* saved with the own position, retried if the 5 s gap refuses it */
