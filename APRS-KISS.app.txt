@@ -92,12 +92,12 @@
 
 #define APP_MODE 1
 #define APP_BT 1
-#define APP_VERSION "1.98"
+#define APP_VERSION "2.00"
 #define APP_SYSTEM "1.0.22"
 #define APP_NEEDS "BT_Raw"
 #define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
 
-#define RING 512u
+#define RING 1024u
 /* After a client subscribes, cached frames wait this long for a SetHardware "AGE" request before they
  * are sent without AGE frames. A client that writes "AGE" before it subscribes gets them at once. */
 #define CACHE_HOLD_MS 1500u
@@ -171,6 +171,8 @@ typedef struct {
 	volatile uint32_t rr, rw;
 	uint8_t  ring[RING];
 	volatile uint8_t lost;
+	volatile uint8_t down_pending;
+	volatile uint16_t down_handle;
 	volatile uint8_t done;
 	uint8_t  sent, slack, up, modem, bt_ok, rxmode, warn;
 	uint16_t handle;
@@ -317,20 +319,21 @@ static __attribute__((noinline)) void upstr(char *s)
 static const char ADDR_TAG[3][8] = { "PRIVATE", "STATIC", "PUBLIC" };
 static const char UNIT_TAG[3][3] = { "KM", "MI", "NM" };
 
-static void ring_put(Work *w, uint8_t kind, const uint8_t *p, unsigned n)
+static int ring_put(Work *w, uint8_t kind, const uint8_t *p, unsigned n)
 {
 	uint32_t rw = w->rw, rr = w->rr;
 	unsigned i;
 
 	if (n > 31u || (uint32_t)(rw - rr) + 2u + n > RING) {
 		w->lost = 1;
-		return;
+		return 0;
 	}
 	w->ring[rw++ & (RING - 1u)] = kind;
 	w->ring[rw++ & (RING - 1u)] = (uint8_t)n;
 	for (i = 0; i < n; i++)
 		w->ring[rw++ & (RING - 1u)] = p[i];
 	w->rw = rw;
+	return 1;
 }
 
 /* The stored length, or 0 when the ring is empty. A record that does not fit sets kind to 0. */
@@ -395,7 +398,10 @@ static bool on_evt(const uint8_t *p, uint16_t n)
 
 		b[0] = p[3];
 		b[1] = p[4];
-		ring_put(w, RK_DOWN, b, 2);
+		if (!ring_put(w, RK_DOWN, b, 2)) {
+			w->down_handle = (uint16_t)((p[3] | (p[4] << 8)) & 0x0FFFu);
+			w->down_pending = 1;
+		}
 		return true;
 	}
 	if (p[0] == 0x3E && n >= 7u && p[2] == 0x01) {
@@ -559,6 +565,7 @@ static void acl_in(Work *w, const uint8_t *p, unsigned n)
 
 static void link_down(Work *w, uint16_t handle)
 {
+	handle = (uint16_t)(handle & 0x0FFFu);
 	if (w->up && handle != w->handle)
 		return;
 	w->up = 0;
@@ -575,9 +582,19 @@ static void link_up(Work *w, uint16_t handle, uint8_t role)
 	static const uint8_t ask[12] = { 0x12, 1, 8, 0, 24, 0, 40, 0, 0, 0, 0x90, 0x01 };
 
 	handle = (uint16_t)(handle & 0x0FFFu);
-	if (role != 1u || w->up) {
+	if (role != 1u) {
 		ll_hci_disconnect(handle, 0x13);
 		return;
+	}
+	if (w->up) {
+		/* Replace a stale handle instead of rejecting the new connection. */
+		if (w->handle != handle)
+			ll_hci_disconnect(w->handle, 0x13);
+		w->up = 0;
+		w->gatt.cccd = 0;
+		w->pend_n = 0;
+		w->l2n = 0;
+		gBtRaw.links = 0;
 	}
 	w->handle = handle;
 	w->sent = w->done = w->slack = 0;
@@ -600,6 +617,12 @@ static void link_up(Work *w, uint16_t handle, uint8_t role)
 
 static void pump_in(Work *w)
 {
+	if (w->down_pending) {
+		uint16_t h = w->down_handle;
+
+		w->down_pending = 0;
+		link_down(w, h);
+	}
 	if (w->lost) {
 		w->lost = 0;
 		w->l2n = 0;
@@ -1004,7 +1027,9 @@ static void try_tx(Work *w)
 	if (!n)
 		return;
 	learn_own(w, frame, n >= 2u ? n - 2u : 0u);   /* the watch's own position report, FCS left off */
+	pump_in(w);
 	tx_frame(w, frame, n, "SENT");
+	pump_in(w);
 }
 
 static void work(Work *w)
@@ -1028,6 +1053,7 @@ static void disarm(Work *w)
 	gBtRaw.ver = 0;
 	gBtRaw.links = 0;
 	gBtRaw.own = 0;
+	w->down_pending = 0;
 	if (w->up) {
 		ll_hci_disconnect(w->handle, 0x13);
 		w->up = 0;
@@ -3384,7 +3410,7 @@ unsigned aprspos_build_ui(uint8_t *out, unsigned max, const char *dst, const cha
 {
   "name": "APRS KISS",
   "title": "APRS KISS (static address)",
-  "version": "1.99",
+  "version": "2.00",
   "category": "Digital",
   "description": "A KISS TNC over Bluetooth LE. Heard AX.25 frames go to the phone, and KISS frames from the phone are transmitted through the radio's own checks.",
   "system": "1.0.22",
