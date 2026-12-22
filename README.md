@@ -32,7 +32,7 @@ once and then one every 30 s while it stays subscribed. Writing "TEL" again asks
 16-bit values are big endian and the frame is KISS-escaped like any other. Raw RSSI is the radio's own scale:
 dBm = raw / 2 - 160. The level of the last frame is read right after the modem hands the frame over, while the carrier is
 normally still up. The values come from the app API (BATTERY_Millivolts, BATTERY_Percent, RADIO_Rssi). Clients that never
-ask, such as aprs.fi and APRSdroid, never get a TEL frame, so nothing changes for them, and the watch app works with 1.91 as
+ask, such as aprs.fi, Radio Messenger, and RadioMail, never get a TEL frame, so nothing changes for them, and the watch app works with 1.91 as
 before (it just shows no radio battery). The counters line shows "TEL n" once frames have been sent.
 Built with the app builder's toolchain (tools/site_build.mjs); not tried on a radio.
 
@@ -59,7 +59,7 @@ The radio advertises the BLE KISS service used by aprs.fi, under the name **UV5R
 | TX, phone writes | `00000002-ba2a-46c9-ae49-01b0961f68bb` |
 | RX, phone subscribes | `00000003-ba2a-46c9-ae49-01b0961f68bb` |
 
-These apps can use that service: **Radio Messenger** (iOS), **RadioMail**, **aprs.fi** on iOS and Android, **APRS Connect** (Bluetooth LE TNC), and Mobilinkd's **APRSDroid** build with Bluetooth LE. The APRSDroid release from its own site speaks classic Bluetooth serial.
+These apps can use that service: **aprs.fi** (iOS and Android), **Radio Messenger** (iOS), **RadioMail** (iOS), **PocketPacket** (iOS), and **APRS Connect** (Bluetooth LE TNC). Standard **APRSdroid** does not support Bluetooth LE KISS TNCs directly (it uses Classic Bluetooth SPP or TCP KISS, so it requires a local BLE-to-TCP KISS bridge).
 
 There is no pairing. The link rejects pairing so aprs.fi can connect without the radio's passkey. The title shows **ADV** while it is advertising, **LINK** when a phone is connected, and **KISS** once the phone has subscribed.
 
@@ -98,7 +98,7 @@ When a client subscribes, the cached frames are sent first, oldest first, then l
 | radio to client | `C0 06 41 47 45 hi lo C0` | the next data frame was heard `hi*256+lo` seconds ago (capped at 65535, escaped like any KISS byte) |
 | radio to client | `C0 06 45 4E 44 C0` | `END`: the cache is empty, everything from now on is live. Sent once per subscription, also when nothing was cached |
 
-A client that never sends `AGE` (aprs.fi, APRSdroid) sees no extra frames: its cached frames come 1.5 seconds after it subscribes, undated, as plain KISS data frames, and it treats them as just heard. The Garmin watch app ([garmin-aprs-kiss](../garmin-aprs-kiss)) uses `AGE` and `END`: it dates each cached frame as "now minus age" and uses `END` to know when a short background visit can disconnect.
+A client that never sends `AGE` (aprs.fi, Radio Messenger, RadioMail) sees no extra frames: its cached frames come 1.5 seconds after it subscribes, undated, as plain KISS data frames, and it treats them as just heard. The Garmin watch app ([garmin-aprs-kiss](../garmin-aprs-kiss)) uses `AGE` and `END`: it dates each cached frame as "now minus age" and uses `END` to know when a short background visit can disconnect.
 
 **RAM budget.** An app's work area is allocated from the firmware's FM heap of 24 KB (22 KB with FMTX), shared with the FM receiver (about 10.2 KB while it is open), and a mode app keeps that RAM for as long as it runs. The work area (`Work`) is 8016 bytes (including the 2058-byte store-and-forward cache, four 332-byte TX queue slots, and a shared off-stack frame scratch buffer). Shared app variables (limit 1536 bytes) are not used. The constants are in `kiss.h` and `fcache.h`.
 
