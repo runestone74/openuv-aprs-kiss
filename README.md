@@ -2,6 +2,10 @@
 
 ![APRS KISS](aprs_kiss/aprs_kiss.png)
 
+![APRS KISS on a Baofeng UV-5R Mini paired with a Garmin MARQ watch](docs/watch-and-radio.jpg)
+
+*APRS KISS running on a Baofeng UV-5R Mini, paired over BLE with a Garmin MARQ watch.*
+
 A user app for [Open UV-5R Mini](https://github.com/MegaTheLEGEND/Open-UV5R-Mini) that turns the radio into a KISS TNC on Bluetooth LE. Install the app and leave the system firmware as it is.
 
 Both directions are in the app:
