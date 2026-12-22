@@ -59,7 +59,7 @@ The radio advertises the BLE KISS service used by aprs.fi, under the name **UV5R
 | TX, phone writes | `00000002-ba2a-46c9-ae49-01b0961f68bb` |
 | RX, phone subscribes | `00000003-ba2a-46c9-ae49-01b0961f68bb` |
 
-These apps can use that service: **aprs.fi** on iOS and Android, **APRS Connect** (Bluetooth LE TNC), and Mobilinkd's **APRSDroid** build with Bluetooth LE. The APRSDroid release from its own site speaks classic Bluetooth serial.
+These apps can use that service: **Radio Messenger** (iOS), **RadioMail**, **aprs.fi** on iOS and Android, **APRS Connect** (Bluetooth LE TNC), and Mobilinkd's **APRSDroid** build with Bluetooth LE. The APRSDroid release from its own site speaks classic Bluetooth serial.
 
 There is no pairing. The link rejects pairing so aprs.fi can connect without the radio's passkey. The title shows **ADV** while it is advertising, **LINK** when a phone is connected, and **KISS** once the phone has subscribed.
 
@@ -71,7 +71,7 @@ A KISS data frame is `C0`, command `00` (port nibble ignored), the AX.25 bytes w
 
 | Command | What it does |
 | --- | --- |
-| `0x00` data | Queued and transmitted, up to two frames. Payload 16 to 240 bytes, then the FCS. |
+| `0x00` data | Queued and transmitted, up to four frames. Payload 15 to 330 bytes (full AX.25 v2.2 including 15-byte S/U control frames), then the FCS. |
 | `0x01` TX delay | Units of 10 ms. Default 30 (300 ms) since 1.98, as in aprs-pro. Becomes the opening flags, at least 8 and at most 150. |
 | `0x02` persistence | 0 to 255. Default 63. |
 | `0x03` slot time | Units of 10 ms. Default 10 (100 ms). A value of 0 is treated as 10 ms. |
@@ -82,7 +82,7 @@ A KISS data frame is `C0`, command `00` (port nibble ignored), the AX.25 bytes w
 
 Channel access (1.98, after aprs-pro `kiss_ready`): while `RADIO_Carrier()` says the channel is busy, a queued frame waits and the slot timer starts again. Once the channel is idle, the app waits one slot time and then rolls a random number 0 to 255 once per slot. It sends when the roll is at most the persistence, so the chance per slot is (persistence + 1) / 256: persistence 255 always sends, and persistence 0 sends on 1 roll in 256. After 10 seconds of a clear channel without a winning roll the frame is sent anyway. A busy channel never forces a send. The check never blocks: it runs once per app tick, so the screen, keys and Bluetooth keep working while a frame waits. Full duplex skips the check.
 
-Since 1.98 the frames this app builds itself (manual beacon on key 1, auto-beacon, auto-ACK and quick replies) go into the same two-frame KISS TX queue and follow the same channel access. Key 1 shows `BEACON QUEUED`, then `SENT` once the frame has gone out. If the queue is full, the frame is not sent and the status line shows `TX QUEUE FULL`. Auto-ACK and auto-beacon still only run while no Bluetooth client is subscribed. The screen counts received frames (`R`), transmissions (`T`), refusals (`Y`), dropped KISS frames (`D`), frames that did not fit toward the phone (`M`), ignored commands (`I`), and frames waiting in the cache (`C`).
+Since 1.98 the frames this app builds itself (manual beacon on key 1, auto-beacon, auto-ACK and quick replies) go into the same four-frame KISS TX queue and follow the same channel access. Key 1 shows `BEACON QUEUED`, then `SENT` once the frame has gone out. If the queue is full, the frame is not sent and the status line shows `TX QUEUE FULL`. Auto-ACK and auto-beacon still only run while no Bluetooth client is subscribed. The screen counts received frames (`R`), transmissions (`T`), refusals (`Y`), dropped KISS frames (`D`), frames that did not fit toward the phone (`M`), ignored commands (`I`), and frames waiting in the cache (`C`).
 
 ## Store and forward
 
@@ -100,7 +100,7 @@ When a client subscribes, the cached frames are sent first, oldest first, then l
 
 A client that never sends `AGE` (aprs.fi, APRSdroid) sees no extra frames: its cached frames come 1.5 seconds after it subscribes, undated, as plain KISS data frames, and it treats them as just heard. The Garmin watch app ([garmin-aprs-kiss](../garmin-aprs-kiss)) uses `AGE` and `END`: it dates each cached frame as "now minus age" and uses `END` to know when a short background visit can disconnect.
 
-**RAM budget.** An app's work area is allocated from the firmware's FM heap of 24 KB (22 KB with FMTX), shared with the FM receiver (about 10.2 KB while it is open), and a mode app keeps that RAM for as long as it runs. This app's work area grew from about 2.7 KB to 4752 bytes, of which the cache is 2058. Shared app variables (limit 1536 bytes) are not used. The constants are in `fcache.h` (`FCACHE_BYTES`, `FCACHE_DUPE_MS`).
+**RAM budget.** An app's work area is allocated from the firmware's FM heap of 24 KB (22 KB with FMTX), shared with the FM receiver (about 10.2 KB while it is open), and a mode app keeps that RAM for as long as it runs. The work area (`Work`) is 8016 bytes (including the 2058-byte store-and-forward cache, four 332-byte TX queue slots, and a shared off-stack frame scratch buffer). Shared app variables (limit 1536 bytes) are not used. The constants are in `kiss.h` and `fcache.h`.
 
 ## Transmit
 
@@ -121,6 +121,18 @@ A few more limits, all in the current firmware, and none of them need a patch:
 - The app cannot call `BT_Quiet`. A frame that is still queued after the phone disconnects can go out while the radio is advertising, and those bursts can be heard in the audio.
 - Opening any other app stops the mode. Dual watch pauses it.
 
+## Known limitations
+
+These hardware, firmware (stock OpenUV 1.0.26), and protocol limits remain:
+
+- **Receive frame length (16 to 254 bytes before FCS):** Stock OpenUV's `FSKRX_Poll` / `AX25_RxBit` enforces `AX25_MIN_FRAME = 18` and `AX25_MAX_FRAME = 256` bytes including the 2-byte FCS. Incoming on-air 15-byte AX.25 S/U control frames without digipeaters (`SABM`, `UA`, `RR`, `DISC`) and incoming frames longer than 254 bytes payload (for example, maximum-length Radio Messenger Enhanced Messaging or 256-byte info + path frames) are dropped by the firmware RX modem, even though TX supports the full 15 to 330 bytes via `RADIO_SendAfsk`.
+- **TX queue depth (4 frames):** `KISS_AIR_SLOTS = 4` buffers bursts of up to four outgoing frames while transmitting at 1200 bps. Larger bursts drop excess frames (counted in `D`).
+- **BLE ATT MTU = 23:** OpenUV `BT_Raw` uses single 27-byte Link Layer ACL packets without L2CAP TX fragmentation, so each GATT write or notification carries at most 20 KISS bytes. KISS clients stream-reassemble frames across packets.
+- **No CAT / frequency control over KISS:** Standard BLE KISS carries no frequency or mode commands. Clients such as Radio Messenger cannot automatically switch between APRS and Enhanced Messaging frequencies; tune the radio manually (keys **2**, **3**, or **UP**/**DOWN**).
+- **Fixed TX tail and blocking TX:** `KISS_TXTAIL` is stored and displayed, but `RADIO_SendAfsk` always appends 3 closing flags (~20 ms at 1200 bps) and blocks the main loop for the full transmission.
+- **Half-duplex 1200 bps AFSK only:** Setting KISS Full Duplex skips CSMA, but the BK4819 cannot receive while transmitting. 9600 bps G3RUH and FX.25 forward error correction are not supported.
+- **No BLE pairing:** SMP pairing is rejected so iOS, Android, and Garmin Connect IQ KISS clients connect without a passkey. Any connected client can key PTT while radio TX checks allow it.
+
 ## What was tested
 
 `make test` compiles `kiss.c`, `fcache.c` and `gatt_kiss.c` with `gcc -std=c11 -Wall -Wextra -Werror` and checks:
@@ -130,9 +142,9 @@ A few more limits, all in the current firmware, and none of them need a patch:
 - the port nibble is ignored
 - TX delay, persistence, slot time, TX tail and full duplex
 - SetHardware, Return and an unknown command are ignored
-- short, broken and oversized frames are dropped, and a third frame does not fit in the queue of two
+- 14-byte short frames, broken escapes and frames over 330 bytes are dropped; 15-byte AX.25 S/U control frames and 330-byte max AX.25 v2.2 frames are accepted with valid FCS; bursts up to 4 frames queue FIFO and a 5th frame is dropped; back-to-back FEND and `0xFF` Return are handled cleanly
 - preamble flags for 500 ms, 300 ms, 0 ms and a very long delay
-- KISS commands 1 to 5 with TXDELAY 30, and self-built frames in the TX queue (`kiss_queue`, first in first out, third frame refused)
+- KISS commands 1 to 5 with TXDELAY 30, and self-built frames in the TX queue (`kiss_queue`, first in first out, fifth frame refused)
 - CSMA 1.98: busy restarts the slot timer, idle waits for the slot, persistence 63 sends on 64 of 256 rolls, persistence 0, and a busy channel never sends even after 10 s
 - CSMA: full duplex on a busy channel, a future slot, carrier sense, a slot of 0, persistence, and the 10 second ceiling
 - the cache: duplicates within 30 seconds dropped and allowed again after, oldest first, wrap-around, oldest dropped when full, mixed frame sizes

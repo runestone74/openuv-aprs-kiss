@@ -107,16 +107,17 @@ static void test_commands(void)
 static void test_drops(void)
 {
 	Kiss k;
-	uint8_t shortf[14], bad[22], big[245], one[20];
-	unsigned i;
+	uint8_t shortf[18], bad[22], big[KISS_PAYLOAD_MAX + 5u], maxf[KISS_PAYLOAD_MAX + 4u], su[18], out[KISS_AIR_MAX];
+	unsigned i, n;
+	uint16_t fcs;
 
 	kiss_init(&k);
 	shortf[0] = KISS_FEND;
 	shortf[1] = KISS_DATA;
-	for (i = 0; i < 10; i++)
+	for (i = 0; i < 14; i++)
 		shortf[2 + i] = 1;
-	shortf[12] = KISS_FEND;
-	check(feed(&k, shortf, 13) == 0 && k.drops == 1 && !kiss_pending(&k), "shorter than 16 bytes is dropped");
+	shortf[16] = KISS_FEND;
+	check(feed(&k, shortf, 17) == 0 && k.drops == 1 && !kiss_pending(&k), "shorter than 15 bytes is dropped");
 
 	bad[0] = KISS_FEND;
 	bad[1] = KISS_DATA;
@@ -129,21 +130,58 @@ static void test_drops(void)
 
 	big[0] = KISS_FEND;
 	big[1] = KISS_DATA;
-	for (i = 0; i < 241; i++)
+	for (i = 0; i < KISS_PAYLOAD_MAX + 1u; i++)
 		big[2 + i] = 3;
-	big[243] = KISS_FEND;
-	check(feed(&k, big, 244) == 0 && k.drops == 3, "more than 240 bytes is dropped");
+	big[KISS_PAYLOAD_MAX + 3u] = KISS_FEND;
+	check(feed(&k, big, KISS_PAYLOAD_MAX + 4u) == 0 && k.drops == 3, "more than 330 bytes is dropped");
 
-	one[0] = KISS_FEND;
-	one[1] = KISS_DATA;
-	for (i = 0; i < 16; i++)
-		one[2 + i] = 4;
-	one[18] = KISS_FEND;
-	check(feed(&k, one, 19) == 1, "first frame queued");
-	check(feed(&k, one, 19) == 1, "second frame queued");
-	check(feed(&k, one, 19) == 0 && k.drops == 4 && kiss_pending(&k) == 2, "the queue holds two");
+	/* 15-byte AX.25 S/U control frame (e.g. SABM/UA/RR/DISC without digipeaters or PID) */
+	su[0] = KISS_FEND;
+	su[1] = KISS_DATA;
+	for (i = 0; i < 14; i++)
+		su[2 + i] = (uint8_t)('A' << 1);
+	su[15] |= 1u;
+	su[16] = 0x2Fu; /* SABM */
+	su[17] = KISS_FEND;
+	check(feed(&k, su, 18) == 1 && kiss_pending(&k) == 1, "15-byte AX.25 S/U control frame accepted");
+	n = kiss_take(&k, out, sizeof out);
+	fcs = kiss_fcs(su + 2, 15);
+	check(n == 17 && out[15] == (uint8_t)fcs && out[16] == (uint8_t)(fcs >> 8), "15-byte frame gets valid FCS");
+
+	/* Full 330-byte AX.25 v2.2 frame (also verifies no buffer overflow into qh/qn when appending FCS) */
+	maxf[0] = KISS_FEND;
+	maxf[1] = KISS_DATA;
+	for (i = 0; i < KISS_PAYLOAD_MAX; i++)
+		maxf[2 + i] = (uint8_t)(0x20u + (i % 64u));
+	maxf[KISS_PAYLOAD_MAX + 2u] = KISS_FEND;
+	check(feed(&k, maxf, KISS_PAYLOAD_MAX + 3u) == 1 && kiss_pending(&k) == 1, "330-byte max AX.25 frame accepted");
+	n = kiss_take(&k, out, sizeof out);
+	fcs = kiss_fcs(maxf + 2, KISS_PAYLOAD_MAX);
+	check(n == KISS_AIR_MAX && !memcmp(out, maxf + 2, KISS_PAYLOAD_MAX) &&
+	      out[KISS_PAYLOAD_MAX] == (uint8_t)fcs && out[KISS_PAYLOAD_MAX + 1u] == (uint8_t)(fcs >> 8),
+	      "330-byte frame comes back intact with valid FCS");
+
+	/* Back-to-back FENDs and KISS Return (0xFF) are handled cleanly */
+	{
+		static const uint8_t edge[] = { KISS_FEND, KISS_FEND, 0xFF, KISS_FEND, KISS_FEND };
+		unsigned ign = k.ignored;
+		check(feed(&k, edge, sizeof edge) == 0 && k.ignored == ign + 1 && !kiss_pending(&k),
+		      "back-to-back FEND and 0xFF Return ignored cleanly");
+	}
+
+	/* Burst fills KISS_AIR_SLOTS (4 frames); 5th frame is dropped */
+	for (i = 0; i < KISS_AIR_SLOTS; i++) {
+		su[16] = (uint8_t)(0x20u + i);
+		check(feed(&k, su, 18) == 1, "burst frame queued");
+	}
+	check(feed(&k, su, 18) == 0 && k.drops == 4 && kiss_pending(&k) == KISS_AIR_SLOTS, "the queue holds four");
 	kiss_parser_reset(&k);
-	check(kiss_pending(&k) == 2, "resetting the parser keeps the queue");
+	check(kiss_pending(&k) == KISS_AIR_SLOTS, "resetting the parser keeps the queue");
+	for (i = 0; i < KISS_AIR_SLOTS; i++) {
+		n = kiss_take(&k, out, sizeof out);
+		check(n == 17 && out[14] == (uint8_t)(0x20u + i), "burst frames drain in FIFO order");
+	}
+	check(kiss_pending(&k) == 0, "queue is empty after draining");
 }
 
 static void test_preamble(void)
@@ -326,7 +364,7 @@ static void mkframe(uint8_t *f, unsigned n, uint8_t seed)
 static void test_fcache(void)
 {
 	static FCache c;
-	uint8_t f[240], out[240];
+	uint8_t f[FCACHE_FRAME_MAX], out[FCACHE_FRAME_MAX];
 	uint32_t t = 0;
 	unsigned n, i, stored = 0;
 
@@ -343,7 +381,11 @@ static void test_fcache(void)
 	check(n == 60 && t == 40000, "cache: second record");
 	fcache_pop(&c);
 	check(c.count == 0 && c.used == 0, "cache: empty after pops");
-	check(fcache_put(&c, f, 0, 1) == 0 && fcache_put(&c, f, 241, 1) == 0, "cache: empty and oversized frames refused");
+	mkframe(f, FCACHE_FRAME_MAX, 9);
+	check(fcache_put(&c, f, FCACHE_FRAME_MAX, 2) == 1 && fcache_peek(&c, out, sizeof out, &t) == FCACHE_FRAME_MAX &&
+	      !memcmp(out, f, FCACHE_FRAME_MAX), "cache: max-size frame (330 B) stored and retrieved");
+	fcache_pop(&c);
+	check(fcache_put(&c, f, 0, 1) == 0 && fcache_put(&c, f, FCACHE_FRAME_MAX + 1u, 1) == 0, "cache: empty and oversized frames refused");
 
 	/* fill past capacity: the oldest go, the newest stay, and records wrap around the ring */
 	fcache_init(&c);
@@ -812,9 +854,9 @@ static void test_csma_198(void)
 	kiss_init(&k);
 	for (i = 0; i < sizeof frame; i++)
 		frame[i] = (uint8_t)i;
-	check(kiss_queue(&k, frame, sizeof frame) == 1 && kiss_pending(&k) == 1, "kiss_queue adds a frame");
-	check(kiss_queue(&k, frame, sizeof frame) == 1 && kiss_pending(&k) == 2, "kiss_queue adds a second frame");
-	check(kiss_queue(&k, frame, sizeof frame) == 0 && k.drops == 1, "kiss_queue refuses a third frame");
+	for (i = 0; i < KISS_AIR_SLOTS; i++)
+		check(kiss_queue(&k, frame, sizeof frame) == 1 && kiss_pending(&k) == (int)(i + 1u), "kiss_queue adds a frame");
+	check(kiss_queue(&k, frame, sizeof frame) == 0 && k.drops == 1, "kiss_queue refuses a fifth frame");
 	{
 		uint8_t out[32];
 		unsigned n = kiss_take(&k, out, sizeof out);
