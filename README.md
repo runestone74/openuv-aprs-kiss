@@ -1,5 +1,7 @@
 # APRS KISS
 
+![APRS KISS](aprs_kiss/aprs_kiss.png)
+
 A user app for [Open UV-5R Mini](https://github.com/MegaTheLEGEND/Open-UV5R-Mini) that turns the radio into a KISS TNC on Bluetooth LE. Install the app and leave the system firmware as it is.
 
 Both directions are in the app:
@@ -10,16 +12,10 @@ Both directions are in the app:
 The phone builds the AX.25 header. This app does not insert a call sign.
 
 
-## Branch static-addr: advertising address for Garmin watches (1.91)
+## Advertising address for Garmin watches (OpenUV 1.0.26+)
 
-Bundle: `APRS-KISS-STATIC.app.txt`. Test with key 8 on the adv-variants build showed that a Garmin MARQ (Connect IQ) never lists the
-radio's connectable advertising, which uses a non-resolvable private address, but does list a public-type address.
-This build asks the system for another address through `gBtRaw.addr`: **8** cycles PUBLIC (2, default), STATIC (1, static
-random, this radio's own) and PRIVATE (0, as before). The bottom line shows the choice.
-
-Stock OpenUV ignores `gBtRaw.addr` (always PRIVATE). It needs the system change on
-https://github.com/runestone74/Open-UV5R-Mini/tree/static-app-address (one function in src/platform/jl_sdk/bt_le.c).
-Not tried on a radio.
+Garmin Connect IQ watches ignore connectable BLE advertising that uses a non-resolvable private address, but list public or static-random addresses.
+Key **8** cycles `gBtRaw.addr` (built into stock OpenUV 1.0.26+): **PUBLIC** (2, default), **STATIC** (1, static random) and **PRIVATE** (0, rotating). The bottom line shows the current mode.
 
 ## Telemetry for the Garmin watch app (1.92)
 
@@ -108,7 +104,7 @@ Before a frame goes out, the app calls `RADIO_TxRefusal` and `RADIO_StartTx`. A 
 
 The transmit audio is Bell 202, 1200 and 2200 Hz. The receive modem is 1200/1800 or 1200/2400, the same two choices as the APRS app. **\*** selects which one. Both sit away from Bell 202's 2200 Hz mark tone.
 
-While a phone is connected it can key the transmitter, on whatever frequency the radio is tuned to, whenever those checks pass. That is the point of a KISS TNC and it is also the risk. If another radio is already beaconing as SA0RUN-7, use a different SSID here, or do not beacon from both at once.
+While a phone is connected it can key the transmitter, on whatever frequency the radio is tuned to, whenever those checks pass. That is the point of a KISS TNC and it is also the risk. If another radio is already beaconing as N0CALL-7, use a different SSID here, or do not beacon from both at once.
 
 ## ATAK and a Garmin watch
 

@@ -1,5 +1,5 @@
 // APRS KISS: KISS over Bluetooth LE, both ways. Heard packets go to the phone, and the phone can transmit.
-/* Comments for SA0RUN, added for the app builder. They do not change the code.
+/*
  *
  * What the app does:
  * Heard AX.25 frames are sent to the phone as KISS over Bluetooth Low Energy.
@@ -13,9 +13,8 @@
  * UP / DOWN steps through the official APRS frequencies (1.96).
  * * switches receive tones between 1200/1800 and 1200/2400.
  * 0 clears the counters. 5 drops the link and starts advertising again.
- * Branch static-addr: 8 cycles the advertising address the system is asked for (gBtRaw.addr):
- * PUBLIC (2, the default), STATIC (1, static random) or PRIVATE (0, the old rotating one).
- * Only a system with the static-app-address change uses it; older systems always use PRIVATE.
+ * 8 cycles the BLE advertising address (gBtRaw.addr, OpenUV 1.0.26+):
+ * PUBLIC (2, default), STATIC (1, static random) or PRIVATE (0, rotating).
  * EXIT leaves the app running if MODULATION is APRS KISS.
  *
  * The phone:
@@ -23,7 +22,6 @@
  * NA7Q's APRSdroid can read BLE KISS. ATAK's UV-PRO plugin wants classic
  * Bluetooth serial, so ATAK is reached through APRSdroid and the APRS Import plugin.
  * A connected phone can key the transmitter when the radio's checks allow it.
- * Not tried on a radio.
  */
 /* APRS KISS: a UV-5R Mini app that is a KISS TNC over Bluetooth LE.
  *
@@ -58,7 +56,7 @@
  * (kiss.h). Opt-in like AGE, so other clients never see them.
  *
  * Station and distance (1.93): line 5 shows the source callsign of the last heard frame and, when the
- * frame carries a position and the radio's own position is known, the distance ("SA0RUN-7 22.1KM").
+ * frame carries a position and the radio's own position is known, the distance ("N0CALL-7 22.1KM").
  * Own position is learned from a position report the connected client (the watch) transmits, and kept
  * in the app's storage together with the RX mode.
  *
@@ -92,9 +90,9 @@
 #define APP_MODE 1
 #define APP_BT 1
 #define APP_VERSION "2.00"
-#define APP_SYSTEM "1.0.22"
+#define APP_SYSTEM "1.0.26"
 #define APP_NEEDS "BT_Raw"
-#define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
+#define APP_WARN "A connected BLE client can key the transmitter on the current frequency when the radio's own TX checks allow it."
 
 #define RING 1024u
 /* After a client subscribes, cached frames wait this long for a SetHardware "AGE" request before they

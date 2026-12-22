@@ -9,7 +9,7 @@
 
 #include <stdint.h>
 
-/* Source callsign and SSID of an AX.25 frame as text ("SA0RUN-7", "SM0ABC"), capitals.
+/* Source callsign and SSID of an AX.25 frame as text ("N0CALL-7", "N0CALL"), capitals.
  * Returns the length, or 0 when the address field is not valid. out holds at least 10 bytes. */
 unsigned aprspos_source(const uint8_t *frame, unsigned len, char *out);
 
@@ -38,7 +38,7 @@ const char *aprspos_bearing_str(unsigned dir);
 unsigned aprspos_format_distance(uint32_t m, int units, char *out);
 
 /* Line 5: the source callsign, followed by distance and compass bearing when the frame has a position
- * and own_known is set ("SA0RUN-7 22.1KM NE"). out holds at least 22 bytes. Returns the length, 0 if no source. */
+ * and own_known is set ("N0CALL-7 22.1KM NE"). out holds at least 22 bytes. Returns the length, 0 if no source. */
 unsigned aprspos_dist_bearing(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2, int units, char *out);
 
 unsigned aprspos_line(const uint8_t *frame, unsigned len, int own_known, int32_t own_lat, int32_t own_lon,

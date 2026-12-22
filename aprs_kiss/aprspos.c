@@ -473,7 +473,7 @@ int aprspos_call_match(const char *addressee, const char *own_call)
 	}
 	if (!addressee[i] && !own_call[i])
 		return 1;
-	/* Addressee without SSID matches own callsign with SSID (e.g. SA0RUN matches SA0RUN-9). */
+	/* Addressee without SSID matches own callsign with SSID (e.g. N0CALL matches N0CALL-9). */
 	if (!addressee[i] && own_call[i] == '-')
 		return 1;
 	return 0;

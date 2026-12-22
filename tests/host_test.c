@@ -208,8 +208,8 @@ static void test_gatt(void)
 	uint8_t svc[22];
 	uint8_t txd[23], rxd[23];
 
-	kiss_gatt_init(&g, "SA0RUN");
-	check(g.name_len == 6 && memcmp(g.name, "SA0RUN", 6) == 0, "GAP name");
+	kiss_gatt_init(&g, "N0CALL");
+	check(g.name_len == 6 && memcmp(g.name, "N0CALL", 6) == 0, "GAP name");
 
 	req[0] = 0x02;
 	req[1] = 0x00;
@@ -508,35 +508,35 @@ static void test_aprspos(void)
 	int32_t la, lo;
 
 	/* source callsign */
-	n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)">status", 7);
-	check(aprspos_source(f, n, out) == 8 && !strcmp(out, "SA0RUN-7"), "source SA0RUN-7");
-	n = apos_frame(f, "APAT16", "SM0ABC", 0, (const uint8_t *)">status", 7);
-	check(aprspos_source(f, n, out) == 6 && !strcmp(out, "SM0ABC"), "source SM0ABC no SSID");
-	n = apos_frame(f, "APAT16", "SA0RUN-12", 0, (const uint8_t *)">status", 7);
-	check(aprspos_source(f, n, out) && !strcmp(out, "SA0RUN-12"), "source SSID 12");
+	n = apos_frame(f, "APAT16", "N0CALL-7", 1, (const uint8_t *)">status", 7);
+	check(aprspos_source(f, n, out) == 8 && !strcmp(out, "N0CALL-7"), "source N0CALL-7");
+	n = apos_frame(f, "APAT16", "W1TEST", 0, (const uint8_t *)">status", 7);
+	check(aprspos_source(f, n, out) == 6 && !strcmp(out, "W1TEST"), "source W1TEST no SSID");
+	n = apos_frame(f, "APAT16", "N0CALL-12", 0, (const uint8_t *)">status", 7);
+	check(aprspos_source(f, n, out) && !strcmp(out, "N0CALL-12"), "source SSID 12");
 	check(!aprspos_source(f, 10, out), "source: short frame rejected");
 
 	/* uncompressed */
-	check_pos("APAT16", "SA0RUN-7", 1, "!4903.50N/07201.75W-", 49 + 3.50 / 60, -(72 + 1.75 / 60), "uncompressed !");
-	check_pos("APAT16", "SA0RUN-7", 0, "=5920.06N/01804.03E>", 59 + 20.06 / 60, 18 + 4.03 / 60, "uncompressed = Stockholm");
-	check_pos("APAT16", "SA0RUN-7", 0, "/092345z4903.50S/07201.75E-", -(49 + 3.50 / 60), 72 + 1.75 / 60, "uncompressed / timestamp, S E");
-	check_pos("APAT16", "SA0RUN-7", 0, "@092345z4903.50N/07201.75W-", 49 + 3.50 / 60, -(72 + 1.75 / 60), "uncompressed @ timestamp");
-	check_pos("APAT16", "SA0RUN-7", 0, "!4903.5 N/07201.7 W-", 49 + 3.5 / 60, -(72 + 1.7 / 60), "uncompressed ambiguity spaces");
-	n = apos_frame(f, "APAT16", "SA0RUN-7", 0, (const uint8_t *)">no position", 12);
+	check_pos("APAT16", "N0CALL-7", 1, "!4903.50N/07201.75W-", 49 + 3.50 / 60, -(72 + 1.75 / 60), "uncompressed !");
+	check_pos("APAT16", "N0CALL-7", 0, "=5920.06N/01804.03E>", 59 + 20.06 / 60, 18 + 4.03 / 60, "uncompressed = Stockholm");
+	check_pos("APAT16", "N0CALL-7", 0, "/092345z4903.50S/07201.75E-", -(49 + 3.50 / 60), 72 + 1.75 / 60, "uncompressed / timestamp, S E");
+	check_pos("APAT16", "N0CALL-7", 0, "@092345z4903.50N/07201.75W-", 49 + 3.50 / 60, -(72 + 1.75 / 60), "uncompressed @ timestamp");
+	check_pos("APAT16", "N0CALL-7", 0, "!4903.5 N/07201.7 W-", 49 + 3.5 / 60, -(72 + 1.7 / 60), "uncompressed ambiguity spaces");
+	n = apos_frame(f, "APAT16", "N0CALL-7", 0, (const uint8_t *)">no position", 12);
 	check(!aprspos_position(f, n, &la, &lo), "status report has no position");
-	n = apos_frame(f, "APAT16", "SA0RUN-7", 0, (const uint8_t *)"!49xx.50N/07201.75W-", 20);
+	n = apos_frame(f, "APAT16", "N0CALL-7", 0, (const uint8_t *)"!49xx.50N/07201.75W-", 20);
 	check(!aprspos_position(f, n, &la, &lo), "bad digits rejected");
 
 	/* compressed: the APRS 1.0.1 example, /5L!!<*e7> sT, 49 03.50 N, 072 01.75 W */
-	check_pos("APAT16", "SA0RUN-7", 0, "!/5L!!<*e7> sT", 49 + 30.0 / 60, -(72 + 45.0 / 60), "compressed");
-	check_pos("APAT16", "SA0RUN-7", 0, "=/5L!!<*e7> sT", 49 + 30.0 / 60, -(72 + 45.0 / 60), "compressed =");
-	n = apos_frame(f, "APAT16", "SA0RUN-7", 0, (const uint8_t *)"!/5L!\x01<*e7>", 12);
+	check_pos("APAT16", "N0CALL-7", 0, "!/5L!!<*e7> sT", 49 + 30.0 / 60, -(72 + 45.0 / 60), "compressed");
+	check_pos("APAT16", "N0CALL-7", 0, "=/5L!!<*e7> sT", 49 + 30.0 / 60, -(72 + 45.0 / 60), "compressed =");
+	n = apos_frame(f, "APAT16", "N0CALL-7", 0, (const uint8_t *)"!/5L!\x01<*e7>", 12);
 	check(!aprspos_position(f, n, &la, &lo), "compressed out-of-range base 91 rejected");
 
 	/* Mic-E: the APRS 1.0.1 chapter 10 example, S32UVT and INFO: 33 25.64 N, 112 07.74 W */
 	{
 		static const uint8_t info[] = { 0x60, '(', '_', 'f', 'n', '"', 'O', 'j', '/', ']', 'c' };
-		n = apos_frame(f, "S32UVT", "SA0RUN-7", 1, info, sizeof info);
+		n = apos_frame(f, "S32UVT", "N0CALL-7", 1, info, sizeof info);
 		check(aprspos_position(f, n, &la, &lo), "Mic-E parses");
 		if (fabs(la / 6000.0 - (33 + 25.64 / 60)) > 0.0005 || fabs(lo / 6000.0 + (112 + 7.74 / 60)) > 0.0005) {
 			fprintf(stderr, "FAIL Mic-E: got %.5f %.5f\n", la / 6000.0, lo / 6000.0);
@@ -591,17 +591,17 @@ static void test_aprspos(void)
 	{
 		int32_t own_lat = (int32_t)((59 + 20.06 / 60) * 6000), own_lon = (int32_t)((18 + 4.03 / 60) * 6000);
 
-		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)"!5920.06N/01804.03E>", 20);
+		n = apos_frame(f, "APAT16", "N0CALL-7", 1, (const uint8_t *)"!5920.06N/01804.03E>", 20);
 		aprspos_line(f, n, 1, own_lat, own_lon, 0, out);
-		check(!strncmp(out, "SA0RUN-7 ", 9) && strstr(out, "M") && !strstr(out, "KM"), "line: same position a few metres");
-		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)"!5932.00N/01804.03E>", 20);
+		check(!strncmp(out, "N0CALL-7 ", 9) && strstr(out, "M") && !strstr(out, "KM"), "line: same position a few metres");
+		n = apos_frame(f, "APAT16", "N0CALL-7", 1, (const uint8_t *)"!5932.00N/01804.03E>", 20);
 		aprspos_line(f, n, 1, own_lat, own_lon, 0, out);
-		check(!strcmp(out, "SA0RUN-7 22.1KM N"), "line: SA0RUN-7 22.1KM N");
+		check(!strcmp(out, "N0CALL-7 22.1KM N"), "line: N0CALL-7 22.1KM N");
 		aprspos_line(f, n, 0, own_lat, own_lon, 0, out);
-		check(!strcmp(out, "SA0RUN-7"), "line: own position unknown, callsign only");
-		n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)">status only", 12);
+		check(!strcmp(out, "N0CALL-7"), "line: own position unknown, callsign only");
+		n = apos_frame(f, "APAT16", "N0CALL-7", 1, (const uint8_t *)">status only", 12);
 		aprspos_line(f, n, 1, own_lat, own_lon, 0, out);
-		check(!strcmp(out, "SA0RUN-7"), "line: no position, callsign only");
+		check(!strcmp(out, "N0CALL-7"), "line: no position, callsign only");
 	}
 
 	/* units (1.94): imperial FT/MI and nautical FT/NM */
@@ -646,14 +646,14 @@ static void test_aprspos(void)
 		int32_t own_lat = (int32_t)((59 + 20.06 / 60) * 6000), own_lon = (int32_t)((18 + 4.03 / 60) * 6000);
 		uint8_t f[200];
 		char out[22];
-		unsigned n = apos_frame(f, "APAT16", "SA0RUN-7", 1, (const uint8_t *)"!5932.00N/01804.03E>", 20);
+		unsigned n = apos_frame(f, "APAT16", "N0CALL-7", 1, (const uint8_t *)"!5932.00N/01804.03E>", 20);
 
 		aprspos_line(f, n, 1, own_lat, own_lon, APRSPOS_KM, out);
-		check(!strcmp(out, "SA0RUN-7 22.1KM N"), "line km");
+		check(!strcmp(out, "N0CALL-7 22.1KM N"), "line km");
 		aprspos_line(f, n, 1, own_lat, own_lon, APRSPOS_MI, out);
-		check(!strcmp(out, "SA0RUN-7 13.7MI N"), "line mi");
+		check(!strcmp(out, "N0CALL-7 13.7MI N"), "line mi");
 		aprspos_line(f, n, 1, own_lat, own_lon, APRSPOS_NM, out);
-		check(!strcmp(out, "SA0RUN-7 11.9NM N"), "line NM");
+		check(!strcmp(out, "N0CALL-7 11.9NM N"), "line NM");
 	}
 }
 
@@ -684,48 +684,48 @@ static void test_v197(void)
 		char from[10], to[10], text[48], msgno[8];
 		unsigned n;
 
-		n = apos_frame(f, "APZUV5", "SM0TUF-4", 1, (const uint8_t *)":SA0RUN-9 :Hello from Stockholm{123", 35);
+		n = apos_frame(f, "APZUV5", "K1TEST-4", 1, (const uint8_t *)":N0CALL-9 :Hello from Stockholm{123", 35);
 		check(aprspos_msg_parse(f, n, from, to, text, sizeof text, msgno, sizeof msgno) == 1, "msg parse returns 1");
-		check(!strcmp(from, "SM0TUF-4"), "msg from SM0TUF-4");
-		check(!strcmp(to, "SA0RUN-9"), "msg to SA0RUN-9");
+		check(!strcmp(from, "K1TEST-4"), "msg from K1TEST-4");
+		check(!strcmp(to, "N0CALL-9"), "msg to N0CALL-9");
 		check(!strcmp(text, "Hello from Stockholm"), "msg text");
 		check(!strcmp(msgno, "123"), "msg msgno 123");
 
 		/* Message without {msgno */
-		n = apos_frame(f, "APZUV5", "SM0TUF-4", 0, (const uint8_t *)":SA0RUN   :No ack needed", 24);
+		n = apos_frame(f, "APZUV5", "K1TEST-4", 0, (const uint8_t *)":N0CALL   :No ack needed", 24);
 		check(aprspos_msg_parse(f, n, from, to, text, sizeof text, msgno, sizeof msgno) == 1, "msg without msgno returns 1");
-		check(!strcmp(to, "SA0RUN"), "msg trimmed addressee SA0RUN");
+		check(!strcmp(to, "N0CALL"), "msg trimmed addressee N0CALL");
 		check(!strcmp(text, "No ack needed"), "msg text without msgno");
 		check(msgno[0] == 0, "msg empty msgno");
 
 		/* ack / rej ignored as user messages (return 2) */
-		n = apos_frame(f, "APZUV5", "SM0TUF-4", 0, (const uint8_t *)":SA0RUN-9 :ack123", 17);
+		n = apos_frame(f, "APZUV5", "K1TEST-4", 0, (const uint8_t *)":N0CALL-9 :ack123", 17);
 		check(aprspos_msg_parse(f, n, from, to, text, sizeof text, msgno, sizeof msgno) == 2, "ack returns 2");
-		n = apos_frame(f, "APZUV5", "SM0TUF-4", 0, (const uint8_t *)":SA0RUN-9 :rej45", 16);
+		n = apos_frame(f, "APZUV5", "K1TEST-4", 0, (const uint8_t *)":N0CALL-9 :rej45", 16);
 		check(aprspos_msg_parse(f, n, from, to, text, sizeof text, msgno, sizeof msgno) == 2, "rej returns 2");
 
 		/* Position frame is not a message */
-		n = apos_frame(f, "APAT16", "SA0RUN-7", 0, (const uint8_t *)"!5920.06N/01804.03E>", 20);
+		n = apos_frame(f, "APAT16", "N0CALL-7", 0, (const uint8_t *)"!5920.06N/01804.03E>", 20);
 		check(aprspos_msg_parse(f, n, from, to, text, sizeof text, msgno, sizeof msgno) == 0, "pos frame not msg");
 
 		/* Callsign matching */
-		check(aprspos_call_match("SA0RUN-9", "SA0RUN-9") == 1, "call match exact");
-		check(aprspos_call_match("sa0run-9", "SA0RUN-9") == 1, "call match case-insensitive");
-		check(aprspos_call_match("SA0RUN", "SA0RUN-9") == 1, "call match base to SSID");
-		check(aprspos_call_match("SA0RUN-7", "SA0RUN-9") == 0, "call mismatch SSID");
-		check(aprspos_call_match("SM0TUF", "SA0RUN-9") == 0, "call mismatch different");
+		check(aprspos_call_match("N0CALL-9", "N0CALL-9") == 1, "call match exact");
+		check(aprspos_call_match("n0call-9", "N0CALL-9") == 1, "call match case-insensitive");
+		check(aprspos_call_match("N0CALL", "N0CALL-9") == 1, "call match base to SSID");
+		check(aprspos_call_match("N0CALL-7", "N0CALL-9") == 0, "call mismatch SSID");
+		check(aprspos_call_match("K1TEST", "N0CALL-9") == 0, "call mismatch different");
 	}
 
 	/* ACK info + AX.25 UI frame building */
 	{
 		uint8_t info[32], f[128];
 		char from[10], to[10], text[48], msgno[8];
-		unsigned ilen = aprspos_build_ack_info("SM0TUF-4", "123", info, sizeof info);
+		unsigned ilen = aprspos_build_ack_info("K1TEST-4", "123", info, sizeof info);
 		unsigned flen;
 		uint16_t fcs;
 
-		check(ilen == 17 && !memcmp(info, ":SM0TUF-4 :ack123", 17), "ack info payload");
-		flen = aprspos_build_ui(f, sizeof f, "APZUV5", "SA0RUN-9", "WIDE1-1,WIDE2-1", info, ilen);
+		check(ilen == 17 && !memcmp(info, ":K1TEST-4 :ack123", 17), "ack info payload");
+		flen = aprspos_build_ui(f, sizeof f, "APZUV5", "N0CALL-9", "WIDE1-1,WIDE2-1", info, ilen);
 		check(flen > 32, "ack UI frame built");
 		fcs = kiss_fcs(f, flen - 2u);
 		check(f[flen - 2u] == (uint8_t)fcs && f[flen - 1u] == (uint8_t)(fcs >> 8), "ack UI FCS valid");
@@ -736,17 +736,17 @@ static void test_v197(void)
 	{
 		uint8_t info[32], f[128];
 		char from[10], to[10], text[48], msgno[8];
-		unsigned ilen = aprspos_build_msg_info("SM0TUF-4", "ON MY WAY", info, sizeof info);
+		unsigned ilen = aprspos_build_msg_info("K1TEST-4", "ON MY WAY", info, sizeof info);
 		unsigned flen;
 		uint16_t fcs;
 
-		check(ilen == 20 && !memcmp(info, ":SM0TUF-4 :ON MY WAY", 20), "quick-reply info payload");
-		flen = aprspos_build_ui(f, sizeof f, "APZUV5", "SA0RUN-9", "WIDE1-1,WIDE2-1", info, ilen);
+		check(ilen == 20 && !memcmp(info, ":K1TEST-4 :ON MY WAY", 20), "quick-reply info payload");
+		flen = aprspos_build_ui(f, sizeof f, "APZUV5", "N0CALL-9", "WIDE1-1,WIDE2-1", info, ilen);
 		check(flen > 32, "quick-reply UI frame built");
 		fcs = kiss_fcs(f, flen - 2u);
 		check(f[flen - 2u] == (uint8_t)fcs && f[flen - 1u] == (uint8_t)(fcs >> 8), "quick-reply UI FCS valid");
 		check(aprspos_msg_parse(f, flen - 2u, from, to, text, sizeof text, msgno, sizeof msgno) == 1, "quick-reply round-trip");
-		check(!strcmp(from, "SA0RUN-9") && !strcmp(to, "SM0TUF-4") && !strcmp(text, "ON MY WAY") && !msgno[0], "quick-reply fields");
+		check(!strcmp(from, "N0CALL-9") && !strcmp(to, "K1TEST-4") && !strcmp(text, "ON MY WAY") && !msgno[0], "quick-reply fields");
 	}
 }
 

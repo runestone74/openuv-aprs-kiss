@@ -1,6 +1,6 @@
 //@file aprs_kiss.c
 // APRS KISS: KISS over Bluetooth LE, both ways. Heard packets go to the phone, and the phone can transmit.
-/* Comments for SA0RUN, added for the app builder. They do not change the code.
+/*
  *
  * What the app does:
  * Heard AX.25 frames are sent to the phone as KISS over Bluetooth Low Energy.
@@ -14,9 +14,8 @@
  * UP / DOWN steps through the official APRS frequencies (1.96).
  * * switches receive tones between 1200/1800 and 1200/2400.
  * 0 clears the counters. 5 drops the link and starts advertising again.
- * Branch static-addr: 8 cycles the advertising address the system is asked for (gBtRaw.addr):
- * PUBLIC (2, the default), STATIC (1, static random) or PRIVATE (0, the old rotating one).
- * Only a system with the static-app-address change uses it; older systems always use PRIVATE.
+ * 8 cycles the BLE advertising address (gBtRaw.addr, OpenUV 1.0.26+):
+ * PUBLIC (2, default), STATIC (1, static random) or PRIVATE (0, rotating).
  * EXIT leaves the app running if MODULATION is APRS KISS.
  *
  * The phone:
@@ -24,7 +23,6 @@
  * NA7Q's APRSdroid can read BLE KISS. ATAK's UV-PRO plugin wants classic
  * Bluetooth serial, so ATAK is reached through APRSdroid and the APRS Import plugin.
  * A connected phone can key the transmitter when the radio's checks allow it.
- * Not tried on a radio.
  */
 /* APRS KISS: a UV-5R Mini app that is a KISS TNC over Bluetooth LE.
  *
@@ -59,7 +57,7 @@
  * (kiss.h). Opt-in like AGE, so other clients never see them.
  *
  * Station and distance (1.93): line 5 shows the source callsign of the last heard frame and, when the
- * frame carries a position and the radio's own position is known, the distance ("SA0RUN-7 22.1KM").
+ * frame carries a position and the radio's own position is known, the distance ("N0CALL-7 22.1KM").
  * Own position is learned from a position report the connected client (the watch) transmits, and kept
  * in the app's storage together with the RX mode.
  *
@@ -93,9 +91,9 @@
 #define APP_MODE 1
 #define APP_BT 1
 #define APP_VERSION "2.00"
-#define APP_SYSTEM "1.0.22"
+#define APP_SYSTEM "1.0.26"
 #define APP_NEEDS "BT_Raw"
-#define APP_WARN "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
+#define APP_WARN "A connected BLE client can key the transmitter on the current frequency when the radio's own TX checks allow it."
 
 #define RING 1024u
 /* After a client subscribes, cached frames wait this long for a SetHardware "AGE" request before they
@@ -3013,7 +3011,7 @@ int aprspos_call_match(const char *addressee, const char *own_call)
 	}
 	if (!addressee[i] && !own_call[i])
 		return 1;
-	/* Addressee without SSID matches own callsign with SSID (e.g. SA0RUN matches SA0RUN-9). */
+	/* Addressee without SSID matches own callsign with SSID (e.g. N0CALL matches N0CALL-9). */
 	if (!addressee[i] && own_call[i] == '-')
 		return 1;
 	return 0;
@@ -3350,7 +3348,7 @@ void     fcache_pop(FCache *c);
 
 #include <stdint.h>
 
-/* Source callsign and SSID of an AX.25 frame as text ("SA0RUN-7", "SM0ABC"), capitals.
+/* Source callsign and SSID of an AX.25 frame as text ("N0CALL-7", "N0CALL"), capitals.
  * Returns the length, or 0 when the address field is not valid. out holds at least 10 bytes. */
 unsigned aprspos_source(const uint8_t *frame, unsigned len, char *out);
 
@@ -3379,7 +3377,7 @@ const char *aprspos_bearing_str(unsigned dir);
 unsigned aprspos_format_distance(uint32_t m, int units, char *out);
 
 /* Line 5: the source callsign, followed by distance and compass bearing when the frame has a position
- * and own_known is set ("SA0RUN-7 22.1KM NE"). out holds at least 22 bytes. Returns the length, 0 if no source. */
+ * and own_known is set ("N0CALL-7 22.1KM NE"). out holds at least 22 bytes. Returns the length, 0 if no source. */
 unsigned aprspos_dist_bearing(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2, int units, char *out);
 
 unsigned aprspos_line(const uint8_t *frame, unsigned len, int own_known, int32_t own_lat, int32_t own_lon,
@@ -3409,11 +3407,12 @@ unsigned aprspos_build_ui(uint8_t *out, unsigned max, const char *dst, const cha
 //@file manifest.json
 {
   "name": "APRS KISS",
-  "title": "APRS KISS (static address)",
+  "title": "APRS KISS",
   "version": "2.00",
-  "category": "Digital",
-  "description": "A KISS TNC over Bluetooth LE. Heard AX.25 frames go to the phone, and KISS frames from the phone are transmitted through the radio's own checks.",
-  "system": "1.0.22",
+  "author": "@runestone74",
+  "category": "Bluetooth",
+  "description": "Bidirectional APRS KISS TNC over Bluetooth LE (aprs.fi, APRSdroid, Garmin Connect IQ). Heard AX.25 frames are forwarded as KISS with a 2 KB store-and-forward cache (AGE/END) and optional TEL battery/RSSI telemetry; incoming KISS frames transmit through the radio's own TX checks. Also runs in background via MODULATION = APRS KISS with standalone station list, messages, quick replies, auto-ACK, and frequency presets.",
+  "system": "1.0.26",
   "sources": [
     "aprs_kiss.c",
     "kiss.c",
@@ -3425,7 +3424,8 @@ unsigned aprspos_build_ui(uint8_t *out, unsigned max, const char *dst, const cha
     "fcache.h",
     "aprspos.h"
   ],
+  "picture": "aprs_kiss.png",
   "needs": "BT_Raw",
-  "warning": "Experimental. A connected phone can key the transmitter when the radio's own checks allow it. Not tried on a radio."
+  "warning": "A connected BLE client can key the transmitter on the current frequency when the radio's own TX checks allow it."
 }
 
