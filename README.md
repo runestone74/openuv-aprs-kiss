@@ -158,3 +158,7 @@ Version 1.1 (store and forward) was also built the way the app builder page buil
 ## Credit
 
 This app calls the Open UV-5R Mini interface. The firmware is separate, under its own MIT licence, Commons Clause and credit condition: [MegaTheLEGEND/Open-UV5R-Mini](https://github.com/MegaTheLEGEND/Open-UV5R-Mini). The sources in this folder were written for this app.
+
+## Support
+
+If you find this project useful and want to support ongoing development, you can [buy me a coffee on Ko-fi](https://ko-fi.com/runestone74).
